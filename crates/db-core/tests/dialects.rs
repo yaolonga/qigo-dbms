@@ -101,6 +101,31 @@ fn delimiters_are_doubled_inside_each_component() {
 }
 
 #[test]
+fn repeated_mixed_delimiters_are_escaped_once_in_schema_table_and_key() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let t = table("业`\"务", "\"\"订单``");
+        let mut s = structure();
+        s.columns[2].name = "组\"`织".into();
+        let (quoted, ordered) = if protocol == Protocol::Mysql {
+            (r#"`业``"务`.`""订单`````"#, r#"ORDER BY `组"``织`, `id`"#)
+        } else {
+            (r#""业`""务"."""""订单``""#, r#"ORDER BY "组""`织", "id""#)
+        };
+        assert_eq!(d.qualified(&t).unwrap(), quoted, "{id}");
+        let prefix = format!("SELECT * FROM {quoted} {ordered} ");
+        assert!(d.page_sql(&t, &s, 1, 1).unwrap().starts_with(&prefix), "{id}");
+        let driver = match protocol {
+            Protocol::Mysql => Driver::Mysql,
+            Protocol::Postgres => Driver::Postgres,
+            Protocol::Sqlite => Driver::Sqlite,
+            Protocol::Dm => continue,
+        };
+        assert_eq!(driver.qualified(&t), quoted, "{id}");
+    }
+}
+
+#[test]
 fn ordered_pages_use_primary_key_positions_and_the_target_syntax() {
     let t = table("业务", "order");
     let s = structure();
@@ -123,22 +148,45 @@ fn ordered_pages_use_primary_key_positions_and_the_target_syntax() {
 }
 
 #[test]
+fn sqlite_page_uses_the_catalogs_main_object_even_with_a_temp_namesake() {
+    let d = Sqlite.dialect();
+    let s = Structure::default();
+    for schema in ["", "main"] {
+        let t = table(schema, "订\"单");
+        assert_eq!(
+            d.page_sql(&t, &s, 2, 1).unwrap(),
+            r#"SELECT * FROM "main"."订""单" LIMIT 1 OFFSET 1"#
+        );
+    }
+    // The SQL generator still honors an explicitly qualified relation.
+    assert_eq!(
+        d.page_sql(&table("temp", "订单"), &s, 1, 5).unwrap(),
+        r#"SELECT * FROM "temp"."订单" LIMIT 5 OFFSET 0"#
+    );
+}
+
+#[test]
 fn unordered_pages_check_bounds_and_use_wide_offsets() {
     let t = table("", "t");
     let s = Structure::default();
     for (kind, id, _, _) in TARGETS {
         let d = kind.dialect();
-        for (page, size) in [(0, 1), (1, 0), (1, 501), (u32::MAX, u32::MAX)] {
+        for (page, size) in [
+            (0, 1), (0, 500), (1, 0), (1, 501), (u32::MAX, 501), (u32::MAX, u32::MAX),
+        ] {
             assert!(d.page_sql(&t, &s, page, size).is_err(), "{id}");
         }
         let first = d.page_sql(&t, &s, 1, 1).unwrap();
+        let wide = d.page_sql(&t, &s, 8_589_936, 500).unwrap();
         let last = d.page_sql(&t, &s, u32::MAX, 500).unwrap();
         assert!(!first.contains("ORDER BY"), "{id}");
         if kind == Dm {
             assert!(first.ends_with("OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY"));
+            assert!(wide.ends_with("OFFSET 4294967500 ROWS FETCH NEXT 500 ROWS ONLY"));
             assert!(last.ends_with("OFFSET 2147483647000 ROWS FETCH NEXT 500 ROWS ONLY"));
         } else {
             assert!(first.ends_with("LIMIT 1 OFFSET 0"), "{id}");
+            assert!(wide.ends_with("LIMIT 500 OFFSET 4294967500"), "{id}");
             assert!(last.ends_with("LIMIT 500 OFFSET 2147483647000"), "{id}");
         }
     }
@@ -242,6 +290,256 @@ fn metadata_binds_names_verbatim_and_rejects_wrong_scope() {
         } else {
             assert_eq!(sql.table_params(&local).unwrap(), ["O'Brien"], "{id}");
             assert!(sql.table_params(&scoped).is_err(), "{id}");
+        }
+    }
+}
+
+fn check_bindings(protocol: Protocol, sql: &str, count: usize) {
+    assert!(sql.starts_with("SELECT ") || sql.starts_with("SHOW "), "{sql}");
+    assert!(!sql.contains(';'), "{sql}");
+    // V$DATABASE is a catalog name, not a numbered parameter.
+    let numbered: Vec<_> = sql
+        .split('$')
+        .skip(1)
+        .filter_map(|s| {
+            let n = s.bytes().take_while(u8::is_ascii_digit).count();
+            (n > 0).then(|| &s[..n])
+        })
+        .collect();
+    if protocol == Protocol::Postgres {
+        assert_eq!(numbered, ["1", "2"][..count], "{sql}");
+        assert!(!sql.contains('?'), "{sql}");
+    } else {
+        assert!(numbered.is_empty(), "{sql}");
+        assert_eq!(sql.matches('?').count(), count, "{sql}");
+    }
+}
+
+#[test]
+fn query_plans_preserve_unfiltered_catalogs_and_bindings_on_permission_denial() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let catalog = d.metadata_sql();
+        let schema = if catalog.requires_schema { "财'务_%?" } else { "" };
+        let t = table(schema, "订单'$2?`\"表");
+        let params = catalog.table_params(&t).unwrap();
+        for (q, original, expected) in [
+            (d.databases_query(None).unwrap(), catalog.databases, &[][..]),
+            (d.tables_query(None).unwrap(), catalog.tables, &[][..]),
+            (d.columns_query(&t).unwrap(), catalog.columns, &params[..]),
+            (d.indexes_query(&t).unwrap(), catalog.indexes, &params[..]),
+        ] {
+            assert_eq!(q.sql, original, "{id}");
+            assert_eq!(q.params, expected, "{id}");
+            assert_eq!(q.on_permission_denied.is_some(), kind != Sqlite, "{id}");
+            assert_ne!(q.on_permission_denied, Some(q.sql), "{id}");
+            for sql in [Some(q.sql), q.on_permission_denied].into_iter().flatten() {
+                check_bindings(protocol, sql, expected.len());
+                for name in expected {
+                    assert!(!sql.contains(name), "{id}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn database_and_table_filters_are_exact_and_never_interpolated() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let (scope, db_predicate, table_predicate) = match protocol {
+            Protocol::Mysql => ("库'_%?`", "SCHEMA_NAME = ?", "TABLE_SCHEMA = ?"),
+            Protocol::Postgres => ("模式'_%$1\"", "datname::text = $1", "table_schema::text = $1"),
+            Protocol::Dm => ("所有者'_%?\"", "NAME = ?", "OWNER = ?"),
+            Protocol::Sqlite => ("main", "name = ?", "'main' = ?"),
+        };
+        let db = d.databases_query(Some(scope)).unwrap();
+        let tables = d.tables_query(Some(scope)).unwrap();
+        assert!(db.sql.contains(db_predicate), "{id}");
+        assert!(tables.sql.contains(table_predicate), "{id}");
+        for q in [db, tables] {
+            assert_eq!(q.params, [scope], "{id}");
+            assert_eq!(q.on_permission_denied.is_some(), kind != Sqlite, "{id}");
+            for sql in [Some(q.sql), q.on_permission_denied].into_iter().flatten() {
+                check_bindings(protocol, sql, 1);
+                if kind != Sqlite {
+                    assert!(!sql.contains(scope), "{id}");
+                }
+            }
+        }
+        if kind != Sqlite {
+            let literal = "库' OR '1'='1";
+            for query in [d.databases_query(Some(literal)), d.tables_query(Some(literal))] {
+                let q = query.unwrap();
+                assert_eq!(q.params, [literal]);
+                assert!(!q.sql.contains(literal));
+                assert!(!q.on_permission_denied.unwrap().contains(literal));
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_filters_and_table_lookups_refuse_invalid_or_ambiguous_scopes() {
+    for (kind, id, _, _) in TARGETS {
+        let d = kind.dialect();
+        for invalid in ["", " \u{3000}", "x\0", "a.b", "x;y", "x--", "x/*y*/", "a\nb"] {
+            assert!(d.databases_query(Some(invalid)).is_err(), "{id}");
+            assert!(d.tables_query(Some(invalid)).is_err(), "{id}");
+        }
+        let wrong = if d.metadata_sql().requires_schema { "" } else { "other" };
+        let t = table(wrong, "订单");
+        assert!(d.columns_query(&t).is_err(), "{id}");
+        assert!(d.indexes_query(&t).is_err(), "{id}");
+        assert!(d.table_from_metadata(wrong, "订单", "VIEW").is_err(), "{id}");
+        if kind == Sqlite {
+            for invalid in ["temp", "attached", "MAIN"] {
+                assert!(d.databases_query(Some(invalid)).is_err());
+                assert!(d.tables_query(Some(invalid)).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn decoding_catalog_rows_preserves_names_and_refuses_unknown_object_kinds() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let (schema, base) = match protocol {
+            Protocol::Postgres => ("财务", "BASE TABLE"),
+            Protocol::Mysql => ("", "BASE TABLE"),
+            Protocol::Dm => ("财务", "TABLE"),
+            Protocol::Sqlite => ("", "table"),
+        };
+        let name = "O'Brien`\" 表";
+        let t = d.table_from_metadata(schema, name, base).unwrap();
+        assert_eq!(t.schema, schema, "{id}");
+        assert_eq!(t.name, name, "{id}");
+        assert!(!t.view, "{id}");
+        for label in ["VIEW", "view", " View  ", "SYSTEM VIEW", "MATERIALIZED VIEW"] {
+            let v = d.table_from_metadata(schema, name, label).unwrap();
+            assert!(v.view, "{id} {label}");
+            assert_eq!(d.columns_query(&t).unwrap().params, d.columns_query(&v).unwrap().params);
+            assert!(d.page_sql(&v, &Structure::default(), 1, 5).is_ok());
+            let column = db_core::DdlColumn::new("i", db_core::DdlType::Integer);
+            assert!(d.create_table_sql(&v, &[column]).is_err());
+        }
+        for unknown in ["", " ", "INDEX", "SEQUENCE", "VIEW LOG", "NOT A TABLE"] {
+            assert!(d.table_from_metadata(schema, name, unknown).is_err(), "{id}");
+        }
+        assert!(d.table_from_metadata(schema, "a.b", base).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn unmapped_column_types_display_as_text_without_losing_native_type_details() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        for missing in [None, Some(""), Some(" \t\u{3000}")] {
+            assert_eq!(d.column_type_or_text(missing), "TEXT", "{id}");
+        }
+        let known = match protocol {
+            Protocol::Mysql => ["bigint unsigned", "decimal(30,10)", "longblob"],
+            Protocol::Postgres => ["uuid[]", "numeric(30,10)", "bytea"],
+            Protocol::Dm => ["VARCHAR2(42)", "NUMBER(30,10)", "BLOB"],
+            Protocol::Sqlite => ["INTEGER", "NUMERIC(30,10)", "BLOB"],
+        };
+        for native in known {
+            assert_eq!(d.column_type_or_text(Some(native)), native, "{id}");
+        }
+    }
+}
+
+#[test]
+fn denied_listings_stay_in_scope_and_still_distinguish_views() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let scope = if kind == Sqlite { "main" } else { "业务" };
+        let db = d.databases_query(Some(scope)).unwrap();
+        let tables = d.tables_query(Some(scope)).unwrap();
+        let (db_guard, table_guard) = match protocol {
+            Protocol::Mysql => {
+                assert!(tables.sql.contains("TABLE_SCHEMA = DATABASE()"));
+                assert!(tables.sql.contains("TABLE_TYPE"));
+                ("DATABASE() = ?", "SHOW FULL TABLES WHERE DATABASE() = ?")
+            }
+            Protocol::Postgres => {
+                assert!(db.sql.contains("has_database_privilege(datname, 'CONNECT')"));
+                assert!(tables.sql.contains("table_type"));
+                for filter in [None, Some(scope)] {
+                    let sql = d.tables_query(filter).unwrap().on_permission_denied.unwrap();
+                    assert!(sql.contains("has_schema_privilege(n.oid, 'USAGE')"));
+                    assert!(sql.contains("has_table_privilege(t.oid, 'SELECT')"));
+                    assert!(sql.contains("t.relkind = 'v' THEN 'VIEW' ELSE 'BASE TABLE'"));
+                    assert!(sql.contains("t.relkind IN ('r', 'p', 'v')"));
+                }
+                ("current_database()::text = $1", "n.nspname::text = $1")
+            }
+            Protocol::Dm => {
+                assert!(tables.sql.contains("OBJECT_TYPE IN ('TABLE', 'VIEW')"));
+                let sql = tables.on_permission_denied.unwrap();
+                assert!(sql.contains("USER_OBJECTS"));
+                assert!(sql.contains("OBJECT_TYPE IN ('TABLE', 'VIEW')"));
+                ("SYS_CONTEXT('USERENV', 'DB_NAME') = ?", "USER = ?")
+            }
+            Protocol::Sqlite => {
+                assert!(tables.sql.contains("type IN ('table', 'view')"));
+                assert!(db.on_permission_denied.is_none());
+                assert!(tables.on_permission_denied.is_none());
+                continue;
+            }
+        };
+        assert!(db.on_permission_denied.unwrap().contains(db_guard), "{id}");
+        assert!(tables.on_permission_denied.unwrap().contains(table_guard), "{id}");
+    }
+}
+
+#[test]
+fn reduced_columns_never_invent_keys_and_reduced_indexes_keep_scope_and_order() {
+    for (kind, id, protocol, _) in TARGETS {
+        let d = kind.dialect();
+        let schema = if d.metadata_sql().requires_schema { "业务" } else { "" };
+        let t = table(schema, "同名表");
+        let cols = d.columns_query(&t).unwrap().on_permission_denied;
+        let keys = d.indexes_query(&t).unwrap().on_permission_denied;
+        if kind == Sqlite {
+            assert!(cols.is_none() && keys.is_none());
+            continue;
+        }
+        let (cols, keys) = (cols.unwrap(), keys.unwrap());
+        assert!(!cols.contains("JOIN"), "{id}");
+        match protocol {
+            Protocol::Mysql => {
+                assert!(cols.contains("IS_NULLABLE, 0, EXTRA, DATA_TYPE"));
+                assert!(cols.contains("TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"));
+                assert!(cols.ends_with("ORDER BY ORDINAL_POSITION"));
+                assert!(keys.contains("u.TABLE_SCHEMA = DATABASE() AND u.TABLE_NAME = ?"));
+                assert!(keys.contains("c.TABLE_NAME = u.TABLE_NAME"));
+                assert!(keys.contains("CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE')"));
+                assert!(keys.ends_with("ORDER BY u.CONSTRAINT_NAME, u.ORDINAL_POSITION"));
+            }
+            Protocol::Postgres => {
+                assert!(cols.contains("0::int"));
+                assert!(cols.contains("information_schema.columns"));
+                assert!(cols.ends_with("ORDER BY ordinal_position"));
+                for sql in [cols, keys] {
+                    assert!(sql.contains("table_schema::text = $1 AND table_name::text = $2"));
+                    assert!(!sql.contains("pg_catalog."));
+                }
+                assert!(keys.contains("constraint_type IN ('PRIMARY KEY', 'UNIQUE')"));
+                assert!(keys.ends_with("ORDER BY constraint_name"));
+            }
+            Protocol::Dm => {
+                assert!(cols.contains("NULLABLE, 0"));
+                assert!(cols.contains("USER_TAB_COLUMNS"));
+                assert!(cols.contains("USER = ? AND TABLE_NAME = ?"));
+                assert!(cols.ends_with("ORDER BY COLUMN_ID"));
+                assert!(keys.contains("USER_INDEXES"));
+                assert!(keys.contains("USER_IND_COLUMNS"));
+                assert!(keys.contains("i.TABLE_OWNER = USER AND i.TABLE_OWNER = ? AND i.TABLE_NAME = ?"));
+                assert!(keys.ends_with("ORDER BY i.INDEX_NAME, c.COLUMN_POSITION"));
+            }
+            Protocol::Sqlite => unreachable!(),
         }
     }
 }

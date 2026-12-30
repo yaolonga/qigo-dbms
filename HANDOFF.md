@@ -1,21 +1,32 @@
-# 栖构数据库 v1 后续 · Session 5 第二十轮四功能文档整合交接 · 2026-12-30
+# 栖构数据库 v1 后续 · Session 6 第二十一轮四功能文档整合交接 · 2026-12-30
 
 ## 一、目标与验收
 
-在 Session 4 文档提交 `ed71f0c` 之后的 `main@1d338e0` 上，对照四份并行说明、合并记录和实际调用点，更新 [README](README.md) 与本交接。仅修改这两份文档。第二十轮的四项实现已合入主线，本轮复验四个 Rust crate、四个 Node 测试脚本和前端生产构建。验收限于离线测试、构建及假数据抽查。
+Session 5 的文档已由 `929e943` 纳入主线。Session 6 在 `main@661c2f0` 对照第二十一轮四份并行说明、合并记录、实际调用点和测试，只更新 [README](README.md) 与本交接。复验四个 Rust crate、五个 Node 测试脚本和前端生产构建。验收限于离线测试、构建及假数据抽查。
 
 ## 二、已完成改动
 
-### 第二十轮四功能的接入状态
+### 第二十一轮四功能的接入状态
 
 | 功能及并行说明 | 功能提交 → 主线合并 | 已接入的位置与边界 |
 | --- | --- | --- |
-| [xlsx 导出](docs/parallel/xlsx-export.md) | `1b68e3c` → `506df02` | `db-io` 默认注册表对 xlsx 仅支持导出。`Xlsx` 逐行写出单张 `Sheet1`，不压缩。导入仍返回 `Unsupported`，尚无 UI 或 IPC。 |
+| [xlsx 导入](docs/parallel/xlsx-import.md) | `6f14aa5` → `c5f9b47` | `crates/db-io/src/lib.rs` 的默认注册表已双向注册 `Xlsx`。导入先缓存并校验单卷 ZIP32，要求所有条目均为 stored（方法 0）。任一条目为 deflate（方法 8），即使不参与工作表读取，也在首次回调前返回含 `deflate` 的 `Unsupported`。 |
+| [MCP SQL 拦截](docs/parallel/mcp-sql-guard.md) | `8f897bf` → `6255dcd` | `crates/db-mcp/src/tools.rs` 处理 `run_query` 时，在参数和连接授权通过后调用 `sql::check`。按授权快照中的驱动和权限分类，拒绝时写审计并阻止执行。独立程序仍用 `Disconnected`，没有授权和真实驱动。应用内查询编辑器不走此检查。 |
+| [连接树搜索](docs/parallel/conn-search.md) | `7d7706b` → `4ff4fc5` | `src/Sidebar.tsx` 调用 `connectionSearch.ts`，多词在同一路径上匹配连接名、主机、种类和已加载库表或视图，不触发加载。先按关键词统计匹配的连接数，再筛种类。支持按名称自然升降序排列，同名保持原顺序。九种检索标签中，六种国产库仅用合成数据验证，`Profile.driver` 仍只有三种。 |
+| [XML 导入导出加固](docs/parallel/xml-io.md) | `1258433` → `661c2f0` | `crates/db-io/src/xml.rs` 保留默认位置导出。默认导入返回 `Unsupported` 且不消费输入。用 `registry.register_importer("xml", Xml)` 启用导入，用 `registry.register_exporter("xml", Xml::named())` 独立切换命名导出。两种布局共用导入器，也支持无表头的平面记录。 |
+
+当前 `db_io::Registry::default()` 中 CSV、JSON、xlsx 双向，SQL 仅导出 INSERT，XML 默认仅导出。通用导入导出 UI 和 IPC 尚未接入。`src/Grid.tsx` 的 CSV 按钮仍在前端处理已加载结果或当前表页。旧 [db-io 说明](docs/parallel/db-io.md) 和 [xlsx 导出说明](docs/parallel/xlsx-export.md) 早于本轮导入实现。
+
+### 第二十轮四功能（已合入）
+
+| 功能及并行说明 | 功能提交 → 主线合并 | 已接入的位置与边界 |
+| --- | --- | --- |
+| [xlsx 导出](docs/parallel/xlsx-export.md) | `1b68e3c` → `506df02` | `Xlsx` 逐行写出未压缩的单张 `Sheet1`，保留表头和 NULL 与空串的区别。第二十一轮新增的导入器可回读符合导入上限的工作簿。 |
 | [建表 DDL](docs/parallel/ddl-gen.md) | `43aaf7f` → `2a73afc` | 仅 `crates/db-core/src/ddl.rs` 提供 `create_table_sql`，按九种数据库、四组方言生成单条 `CREATE TABLE` 文本。不执行 SQL，尚未接入驱动、IPC 或 UI。 |
 | [列统计与整行复制](docs/parallel/grid-stats.md) | `4c369be` → `2852f69` | `src/Grid.tsx` 已接入 `gridStats.ts`。工具栏展示焦点列七项统计，页脚可复制焦点行 TSV 或 JSON。统计与 CSV 使用筛选、排序后的全部已加载查询结果或当前服务端表页，虚拟滚动不缩小统计范围。 |
 | [SQL 格式化](docs/parallel/sql-format.md) | `f094813` → `1d338e0` | `src/Workspace.tsx` 的「格式化」按需加载 `sqlFormat.ts`，按 MySQL、PostgreSQL、SQLite 方言处理 CodeMirror 主选区，主选区为空时处理全文。可独立撤销，不运行查询、不写历史。 |
 
-旧 [db-io 说明](docs/parallel/db-io.md) 中的 xlsx 占位信息已过时。当前 CSV 和 JSON 双向，SQL INSERT、XML、xlsx 仅导出。`db_io::structure` 导出的列与索引记录不能直接重建表。生成 DDL 需调用方另行提供 `DdlColumn`、`DdlType` 及可选的 `DdlDefault`，未支持普通索引、外键、生成列或任意默认表达式。
+`db_io::structure` 导出的列与索引记录不能直接重建表。生成 DDL 需调用方另行提供 `DdlColumn`、`DdlType` 及可选的 `DdlDefault`，未支持普通索引、外键、生成列或任意默认表达式。
 
 ### 此前的工作区整合（`66cf624`）
 
@@ -47,38 +58,56 @@
 
 ## 三、验证与真实结果
 
-### Session 5 单并发复验
+### Session 6 单并发复验
 
 Rust 1.101.0、Node.js 22.14.0、npm 10.9.2。使用项目离线缓存 `CARGO_HOME="$PWD/.local/cargo"`，设置 `CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 CARGO_NET_OFFLINE=true TMPDIR="$PWD/target/tmp"`。Node 工具链设置 `GOMAXPROCS=1 RAYON_NUM_THREADS=1 UV_THREADPOOL_SIZE=1`。完整复验命令见 [README](README.md)。
 
-`cargo test --workspace --offline --locked` 共 **118 项通过，0 失败，2 忽略**。与 Session 4 的 95 项通过相比，新增 18 项 DDL 集成测试、1 项 DDL 文档测试、4 项 xlsx 集成测试。
+`cargo test --workspace --offline --locked` 共 **167 项通过，0 失败，2 忽略**。相比 Session 5 的 118 项通过，增加 19 项 xlsx 集成、18 项 XML 集成、1 项 XML 文档和 11 项 MCP SQL 拦截集成测试。两个并行分支的 db-io 各 54 项都包含原有的 35 项，合并后实测 73 项。
 
 | crate | 通过 | 分项 |
 | --- | ---: | --- |
 | db-core | 48 | 7 单元、18 DDL、10 方言、10 元数据缓存、3 文档 |
 | db-drivers | 7 | 5 单元、2 临时 SQLite 集成。另有 MySQL、PostgreSQL 外部服务测试各 1 项默认忽略 |
-| db-io | 35 | 20 单元、10 流式、4 xlsx、1 文档 |
-| db-mcp | 28 | 27 单元、1 stdio 进程 |
+| db-io | 73 | 20 单元、10 流式、23 xlsx、18 XML、2 文档 |
+| db-mcp | 39 | 27 单元、11 SQL 拦截、1 stdio 进程 |
 
-用 `node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec` 依次运行 `scripts/` 下的四个脚本，共 **72 项通过，0 失败，0 跳过**。Node 提示类型剥离仍为实验功能。
+用 `node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec` 依次运行 `scripts/` 下的五个脚本，共 **88 项通过，0 失败，0 跳过**。Node 提示类型剥离仍为实验功能。
 
 | 脚本 | 通过 | 覆盖内容 |
 | --- | ---: | --- |
+| `test-connection-search.mjs` | 16 | 空清单、零匹配、多词同路径、字面特殊字符、九种计数、稳定排序、连接变更、失效目录与 10,000 条合成连接 |
 | `test-grid-stats.mjs` | 16 | 空结果、全 NULL、混合列、有限十进制数、极值与相消、Unicode 码点、10 万行只读目标列、TSV 转义和 JSON 重名列 |
 | `test-sql-format.mjs` | 32 | 三种方言、参数、引号与注释、异常输入、重复排版、CodeMirror 正反选区、多选区、保护边界及单独撤销 |
 | `test-history-filter.mjs` | 15 | 历史搜索、状态、稳定排序和 50 条窗口 |
 | `test-virtual-grid.mjs` | 9 | 空集、滚动边界、占位高度和键盘导航 |
 
-`npm run build -- --configLoader runner --outDir "$out"` 通过。`tsc --noEmit` 通过，Vite 7.3.8 转换 **1,794 个模块**，耗时 **6.25 秒**。按需加载的 `sqlFormat` 模块为 92.03 kB，gzip 后 26.30 kB。`$out` 是 `target/tmp` 下的独立临时目录，抽查后已清理，未覆盖共享 `dist`。
+`npm run build -- --configLoader runner --outDir "$out"` 通过。`tsc --noEmit` 通过，Vite 7.3.8 转换 **1,795 个模块**，构建耗时 **28.65 秒**。`$out` 是 `target/tmp` 下的独立临时目录，抽查后已清理，未覆盖共享 `dist`。
 
-### 边界核对与独立抽查
+### Session 6 边界核对
 
-- **xlsx**　正式用例覆盖带表头的空表、逐行写入、ZIP 目录与 CRC、中文转义和非法 XML 字符。另用临时程序直接调用本次工作区的 `db-io`。导入和零列导出均返回 `Unsupported` 且未消费输入。16,384 列写到 `XFD`，16,385 列被拒。直接传入行索引验证末行 `A1048576`、下一行越界及 `usize::MAX` 溢出保护，未实际生成百万行。合成工作簿 5 个条目通过 `unzip -t`，XML 文本中逐一核对前导零、科学计数法、NULL、空串、特殊字符与公式样式文本。
-- **DDL**　18 项集成测试核对九种目标的类型映射、引用和转义、名称长度与重复列、复合主键顺序、自增限制、默认值与精度、非法定义及视图拒绝。达梦自增返回错误。本轮只核对生成文本和错误，未在目标库执行 DDL。
+- **xlsx**　正式用例覆盖单字节缓冲、空表、稀疏坐标、重名表头、共享字符串、缓存值、损坏 ZIP、XML 错误、限行与回调中止。固定读取 `xl/worksheets/sheet1.xml`，首个实际行作表头。缺列补 NULL，跳号不补行，空字符串单独保留，公式只取缓存值。导入限制为归档 64 MiB、4,096 个条目、行号 1,048,576、列号 16,384、补齐后 16,777,216 个数据单元格。共享字符串最多 1,048,576 项，按引用累计复制最多 64 MiB。旧流式测试中 xlsx 的 `Unsupported` 对应可直接识别的非 ZIP 输入和零列导出。
+- **MCP**　`crates/db-mcp/tests/sql_guard.rs` 经 `Server::serve` 覆盖三种驱动标识和两档权限。只读查询可含只读 CTE 与完整外层括号。直接 INSERT、UPDATE、DELETE 在只读权限下返回 `read_only`，读写授权仍拒绝无外层条件的 UPDATE、DELETE（`missing_where`）。注释、字符串、子查询中的 WHERE 和空条件均不能替代外层条件。另验 DROP、TRUNCATE、多语句、写入型 CTE、锁定读、SELECT INTO、替换写入、方言引号和 65,536 字节的 32,764 层括号。策略拒绝时审计一次、假执行器零调用，成功时按原文执行一次并记录 `executing` 和 `ok`。独立进程对未授权连接返回 `unauthorized`。
+- **连接树**　前端按名称、主机和种类建索引，排除用户名、端口、内部 ID 与 SQLite 文件路径。加载失败时忽略旧子节点。下级命中可临时展开并手动收起，清除文字保留种类，无匹配时可清除两者并保留排序。保存连接后清除筛选并打开目标。上述交互已核对调用点，未实测窗口。
+- **XML**　用例覆盖位置与命名布局、空名及重名、元数据、NULL 与空串、实体与 CDATA、属性按名对齐、截断、非法字符、错误行宽、回调和读写失败。拒绝 DTD、自定义实体、命名空间和混合行形态。显式注册 `Xml` 后默认最多导入 16,384 列，可用 `Xml::with_column_limit` 调整，已测 0、1、16,384 和 16,385 列。行列限制不约束单个字段字节数。
+
+### Session 6 独立抽查（不计入正式测试数）
+
+- 通过标准输入编译临时程序，链接工作区 `db-io`。用 Node 内置 `zlib` 在内存中重打包本库导出的 5 个 ZIP 条目。原包、全 stored 重打包样本、含 4,096 个条目的样本各回读 4 列 1 行。全 deflate、仅工作表 deflate、仅附加条目 deflate 均返回带 `deflate` 的 `Unsupported`，回调 0 次。附加条目 CRC 损坏或条目数达到 4,097 时均返回 `InvalidData`，回调 0 次。Python 的 `zipfile` 因缺少 `shutil` 无法使用，未安装依赖。
+- XML 两种导出布局在未注册导入器时均拒绝且未消费输入。注册后回读重名、空名、前导零、NULL、空串、中文、特殊字符和 CRLF 一致。无表头的属性换序可对齐。后一行截断时，`Some(1)` 成功并保留未读后缀，`None` 在首次回调后返回 `InvalidData`。xlsx 达到行上限也停止解析后续行，但归档已先读入。两种格式均不自动回滚已回调的行。
+- 核对生产 HTML 引用了入口脚本，入口包含搜索、种类、升降序、零匹配和清除筛选等文案。用演示连接和合成目录核对 `电商 MySQL shop_db orders` 仅在加载后命中，同一连接的不同表不能拼出命中。切换为 SQLite 后结果为空，MySQL 计数仍为 1。未筛选时三种现有驱动各计 1，六种国产库均为 0。
+
+文档复核通过。核对了四个合并提交的父提交、对应并行说明、两份文档的 23 处本地链接和实测分项合计。`bash -n` 检查了 README 的单并发复验命令，XML 注册代码放入 `main` 后通过 `rustc -D warnings` 编译检查。`git diff --check` 通过。
+
+本轮只用假数据及测试创建的临时 SQLite 库，未连接真实主机或真实数据库，未运行全量浏览器回归、桌面构建或原生窗口验收。
+
+### Session 5 验证与独立抽查（历史结果）
+
+此前在 `1d338e0` 上，Rust 118 项通过、0 失败、2 忽略，Node 72 项通过、0 失败、0 跳过。前端构建通过，Vite 转换 1,794 个模块，耗时 6.25 秒。
+
+- **xlsx 导出**　零列导出返回 `Unsupported`，未消费输入。16,384 列写到 `XFD`，16,385 列被拒。直接传入行索引验证末行 `A1048576`、下一行越界及 `usize::MAX` 溢出保护，未实际生成百万行。合成工作簿 5 个条目通过 `unzip -t`，XML 文本中逐一核对前导零、科学计数法、NULL、空串、特殊字符与公式样式文本。
+- **DDL**　18 项集成测试核对九种目标的类型映射、引用和转义、名称长度与重复列、复合主键顺序、自增限制、默认值与精度、非法定义及视图拒绝。达梦自增返回错误。当时只核对生成文本和错误，未在目标库执行 DDL。
 - **前端产物**　确认生产入口包含列统计、整行复制、格式化按钮文案和异步模块引用。加载生产模块，在三种方言下各查选区排版与幂等性、选区切入字符串、未闭合引号、纯注释四种情形。统计使用双精度，复制使用原文，剪贴板中的数据库 NULL 与文本 `NULL` 无法区分。
-- **已知问题**　初次抽查发现 SQLite 未加引号的别名 `first` 后紧跟注释时被改成 `FIRST`。源码和生产模块均可复现。用 sql.js 内存 SQLite 3.54.1 比较 6 组格式化前后的结果。以 `select 1 as first /* 保留 */ from (select 1);` 为例，块注释或行注释（后接换行）两组的列名变化，无注释和使用 `AS "first"` 的其余 4 组均保留列名，6 组值均相同。现有 32 项格式化测试未覆盖此组合，本轮未改源码或测试。
-
-独立抽查不计入 Cargo 或 Node 测试数。本轮仅用假数据、临时 SQLite 和内存示例，未连接真实主机或已有数据库，未安装系统包，未跑全量浏览器回归、桌面构建或原生窗口验收。
+- **已知问题**　初次抽查发现 SQLite 未加引号的别名 `first` 后紧跟注释时被改成 `FIRST`。源码和生产模块均可复现。用 sql.js 内存 SQLite 3.54.1 比较 6 组格式化前后的结果。以 `select 1 as first /* 保留 */ from (select 1);` 为例，块注释或行注释（后接换行）两组的列名变化，无注释和使用 `AS "first"` 的其余 4 组均保留列名，6 组值均相同。现有 32 项格式化测试未覆盖此组合，当时未改源码或测试。
 
 ### 此前的工作区构建与抽查（历史结果，本轮未重跑）
 
@@ -102,14 +131,14 @@ Rust 1.101.0、Node.js 22.14.0、npm 10.9.2。使用项目离线缓存 `CARGO_HO
 
 ## 四、未完成与下一步第一条指令
 
-下一步第一条指令是 `git status --short && git diff --check && git log -6 --first-parent --oneline`，核对文档提交和之后的并行合并，再按最新主线确认剩余工作。
+下一步第一条指令是 `git status --short && git diff --check && git log -7 --first-parent --oneline`，核对 Session 6 文档提交和之后的并行合并，再按最新主线确认剩余工作。
 
-- **xlsx 导入待实现**。后续核对默认注册表的导入方向、空表和空值处理、超限及损坏文件。通用导入导出 UI、后台 IPC、写入事务和失败清理仍待接入，界面只导出已加载数据的 CSV，无法补回截断行。Excel、LibreOffice 打开验证及真实数据库往返均未验收。
+- **通用导入导出 UI 和 IPC 未接入。** xlsx 默认双向，XML 导入需显式注册。后续还需接入写入事务和失败清理。界面只导出已加载数据的 CSV，无法补回截断行。xlsx 尚不支持 deflate、加密、分卷、ZIP64、选择活动表或合并多表。Excel、LibreOffice 文件兼容性及真实数据库往返均未验收。
 - 建表 DDL 需补齐原库元数据到类型化列定义的映射，再接入预览和执行流程。九种方言目标的离线文本测试不能替代实机验证。
 - 后续修复 SQLite 格式化时别名后接注释的大小写问题，补行注释、块注释和引号别名对照用例。列统计、整行复制和格式化已接入前端，真实窗口的焦点、撤销、系统剪贴板权限及窄窗口布局仍需验收。
-- 真实驱动还未接入 MCP `Executor`。宿主需要根据已批准快照解析连接，在修改、删除或仅更改密码时撤权，并在数据库侧落实只读、单语句、超时与资源限制。空目录的 `unauthorized` 只证明授权检查生效。SQL 分类可用 `cargo test -p db-mcp --lib --offline --locked policy_is_per_connection_and_runs_before_the_executor` 复验。
+- **MCP 真实驱动未接入。** 宿主需按已批准快照执行，在修改、删除或仅更改密码时撤权。词法检查无法判断恒真条件、任意函数和触发器的副作用，数据库侧仍需落实只读、单语句、超时与资源限制。使用相同离线环境运行 `cargo test -p db-mcp --test sql_guard --offline --locked` 可复验假执行器的授权后检查。
 - 国产数据库实机未验收，还需接入连接模型、认证、驱动、结果解码和前端。实机验收要逐版本确认 PG 兼容模式、OceanBase 租户和代理端口、DM 客户端绑定方式、系统视图权限与 `OFFSET … FETCH NEXT` 支持。
-- 元数据缓存目前只在 `db-core` crate 层，尚未接入驱动、Registry、IPC 或 UI。连接池已经接入 `db-drivers::run`，查询历史筛选和虚拟滚动已经接入前端，仍需浏览器与原生窗口实测。系统钥匙串尚未实现，已有分页、异步执行、结果限行和前端目录缓存。
+- 连接搜索、种类筛选和排序已接入前端，仍需在浏览器与原生窗口实测连续输入、临时展开、保存后定位和窄侧栏布局。查询历史筛选及虚拟滚动也需窗口实测。元数据缓存目前只在 `db-core` crate 层，尚未接入驱动、Registry、IPC 或 UI。连接池已接入 `db_drivers::run`。系统钥匙串尚未实现。
 - 原生桌面未验收。需在有完整 WebKitGTK 4.1 运行时的机器上验收保存连接、重启、分页编辑及错误提示。真实主机、真实数据库、TLS、安装包和其他操作系统尚未验收。
 
 ## 五、关键约束与排雷结论
@@ -117,5 +146,5 @@ Rust 1.101.0、Node.js 22.14.0、npm 10.9.2。使用项目离线缓存 `CARGO_HO
 - 遵守 AGENTS.md，工作与验证产物限定在项目目录。只用假数据，不读取凭据或配置目录，不记录真实密钥。连接密码仅进程内保存，重启后需在编辑连接中重新输入。
 - 根工作区排除 src-tauri，db-core 可独立测试。桌面依赖的 pkg-config 查找路径与 WebKitGTK 运行时查找辅助进程的路径不同。单独解压库可以完成编译，本环境启动仍查找 /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess。
 - v1 验证时沙箱仅映射 root，原生 PostgreSQL 的 initdb 需要非 root 用户，当时使用 PGlite 配合 pglite-socket 验证协议。浏览器演示的所有连接均使用 SQLite 语法，刷新重置示例数据。桌面端通过 `db_drivers::run` 借还池化会话，查询最多返回 1,000 行；池不会主动清理跨请求会话状态。
-- 主线已包含 v1、方言层、工作区整合、Session 4 文档和第二十轮四项功能，无需重放旧提交。Session 5 只修改 README.md 与 HANDOFF.md，未改源码、测试、脚本、样式、Cargo 清单或锁文件。提交范围排除 `node_modules` 和并行工作树。
-- **Session 5 提交未完成。** `git diff --check` 通过，已核对两份文档的本地链接、四个合并提交及测试分项合计。按指定身份仅对 README.md 和 HANDOFF.md 尝试一次 `git commit --only`，沙箱的只读文件系统拒绝创建 `.git/index.lock`，退出码 128。未重试，改动保留在工作区，HEAD 仍为 `1d338e0`。
+- 主线已包含 Session 5 文档提交 `929e943` 和第二十一轮四项合并，无需重放旧提交。Session 6 只修改 README.md 与 HANDOFF.md，未改源码、测试、脚本、样式、Cargo 清单或锁文件。提交范围排除 `node_modules` 和并行工作树。
+- **Session 6 的文档改动保留在工作区。** 按指定身份对这两份文档尝试了一次 `git commit --only`。沙箱中的 Git 元数据只读，无法创建 `.git/index.lock`，退出码 128。未重试，HEAD 仍为 `661c2f0`。
