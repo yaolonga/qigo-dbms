@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -34,6 +42,7 @@ import {
   type Target,
 } from './model'
 import { Modal } from './ui'
+import { moveCell, ROW_HEIGHT, virtualWindow } from './virtualGrid'
 
 type TableTarget = Target & { table: Relation }
 const statuses: Record<string, string> = { 已完成: 'green', 配送中: 'blue', 待付款: 'orange', 已取消: 'gray' }
@@ -138,6 +147,59 @@ function EditDialog({
   )
 }
 
+function measure(view: HTMLDivElement) {
+  const row = view.querySelector<HTMLTableRowElement>('tbody tr:not([aria-hidden])')
+  const header = view.querySelector('thead')?.offsetHeight ?? 0
+  return { height: row?.offsetHeight || ROW_HEIGHT, viewport: Math.max(0, view.clientHeight - header) }
+}
+
+function useRowWindow(scroll: RefObject<HTMLDivElement | null>, rows: Cell[][], virtual: boolean) {
+  const [range, setRange] = useState(() => virtualWindow(0, 0, ROW_HEIGHT, rows.length))
+  useLayoutEffect(() => {
+    const view = scroll.current
+    if (!view || !virtual) return
+    let metrics = measure(view)
+    const update = () => {
+      const { height, viewport } = metrics
+      const next = virtualWindow(view.scrollTop, viewport, height, rows.length)
+      // A top spacer counts as one tr. Keep the existing nth-child stripes aligned.
+      if (next.start > 0 && next.start % 2 === 0) {
+        next.start--
+        next.top -= height
+      }
+      setRange((prev) =>
+        prev.start === next.start &&
+        prev.end === next.end &&
+        prev.top === next.top &&
+        prev.bottom === next.bottom
+          ? prev
+          : next,
+      )
+    }
+    update()
+    const observer = new ResizeObserver(() => {
+      metrics = measure(view)
+      update()
+    })
+    observer.observe(view)
+    observer.observe(view.querySelector('table')!)
+    view.addEventListener('scroll', update)
+    return () => {
+      observer.disconnect()
+      view.removeEventListener('scroll', update)
+    }
+  }, [scroll, virtual, rows])
+  return virtual ? range : { start: 0, end: rows.length, top: 0, bottom: 0 }
+}
+
+function Spacer({ height, columns }: { height: number; columns: number }) {
+  return (
+    <tr aria-hidden="true">
+      <td colSpan={columns + 1} style={{ height, padding: 0, border: 0 }} />
+    </tr>
+  )
+}
+
 type Props = {
   grid: Grid
   ms: number
@@ -154,11 +216,12 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
   const [filter, showFilter] = useState(false)
   const [term, search] = useState('')
   const [sort, order] = useState<{ index: number; asc: boolean }>()
+  // The dialog owns a snapshot of the record keys and draft, independent of mounted rows.
   const [editing, setEdit] = useState<{ edit: Edit; col: Column }>()
   const [notice, notify] = useState('')
   const [messages, showMessages] = useState(false)
   const scroll = useRef<HTMLDivElement>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     scroll.current?.scrollTo(0, 0)
     setFocus(undefined)
   }, [page, size, term, sort, grid])
@@ -175,12 +238,14 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
     !table.table.view &&
     keys.length > 0 &&
     !keys.some((k) => k.readOnly || !grid.columns.includes(k.name))
-  const raw = grid.rows.filter(
-    (row) => !term || row.some((v) => v?.toLowerCase().includes(term.toLowerCase())),
-  )
-  const types = grid.columns.map((_, i) => cellType(grid, i))
-  if (sort)
-    raw.sort((a, b) => {
+  const types = useMemo(() => grid.columns.map((_, i) => cellType(grid, i)), [grid])
+  const raw = useMemo(() => {
+    const needle = term.toLowerCase()
+    const data = needle
+      ? grid.rows.filter((row) => row.some((v) => v?.toLowerCase().includes(needle)))
+      : grid.rows
+    if (!sort) return data
+    return [...data].sort((a, b) => {
       const x = a[sort.index] ?? '',
         y = b[sort.index] ?? ''
       const bothIntegers = /^-?\d+$/.test(x) && /^-?\d+$/.test(y)
@@ -192,9 +257,18 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
             : Number(x) - Number(y)
       return diff * (sort.asc ? 1 : -1)
     })
+  }, [grid, term, sort, types])
   const total = grid.total ?? raw.length
   const pages = Math.max(1, Math.ceil(total / size))
-  const rows = table ? raw : raw.slice((page - 1) * size, page * size)
+  // Query results are paged locally. A table grid already contains just one server page.
+  const rows = useMemo(
+    () => (table ? raw : raw.slice((page - 1) * size, page * size)),
+    [table, raw, page, size],
+  )
+  const virtual = raw.length > 200 && !messages && rows.length > 0 && grid.columns.length > 0
+  const { start, end, top, bottom } = useRowWindow(scroll, rows, virtual)
+  const visible = virtual ? rows.slice(start, end) : rows
+
   function begin(row: Cell[], index: number) {
     if (!table) {
       notify('查询结果只读，请在表数据标签中编辑')
@@ -226,6 +300,36 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
       notify('剪贴板不可用，可直接选择文字复制')
     }
   }
+  function handleKey(e: KeyboardEvent<HTMLDivElement>) {
+    const view = e.currentTarget
+    if (e.target !== view || e.altKey || e.shiftKey) return
+    const control = e.ctrlKey || e.metaKey
+    if (focus && control && e.key === 'c' && !window.getSelection()?.toString()) {
+      e.preventDefault()
+      copy()
+      return
+    }
+    if (focus && !control && (e.key === 'Enter' || e.key === 'F2')) {
+      e.preventDefault()
+      begin(rows[focus[0]], focus[1])
+      return
+    }
+
+    const { height, viewport } = measure(view)
+    const step = Math.max(1, Math.floor(viewport / height))
+    const next = moveCell(focus, e.key, control, rows.length, grid.columns.length, step)
+    if (!next) return
+    e.preventDefault()
+    setFocus(next)
+    const y = next[0] * height
+    if (y < view.scrollTop) view.scrollTop = y
+    else if (y + height > view.scrollTop + viewport) view.scrollTop = y + height - viewport
+    const cell = view.querySelectorAll('th')[next[1] + 1].getBoundingClientRect()
+    const left = view.getBoundingClientRect().left
+    if (cell.left < left) view.scrollLeft += cell.left - left
+    else if (cell.right > left + view.clientWidth) view.scrollLeft += cell.right - left - view.clientWidth
+  }
+
   const hasColumns = grid.columns.length > 0
   const description = hasColumns ? '返回 ' + grid.rows.length + ' 行' : '影响 ' + (grid.affected ?? 0) + ' 行'
   return (
@@ -307,14 +411,15 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
             className="grid-scroll"
             ref={scroll}
             tabIndex={0}
-            onKeyDown={(e) => {
-              if (focus && (e.metaKey || e.ctrlKey) && e.key === 'c' && !window.getSelection()?.toString()) {
-                e.preventDefault()
-                copy()
-              }
-            }}
+            style={virtual ? { overflowAnchor: 'none' } : undefined}
+            onKeyDown={handleKey}
           >
-            <table className="sheet">
+            <table
+              className="sheet"
+              aria-rowcount={virtual ? rows.length + 1 : undefined}
+              // Keep column positions stable as the widest value moves in and out of the DOM.
+              style={virtual ? { tableLayout: 'fixed', minWidth: 45 + 150 * grid.columns.length } : undefined}
+            >
               <thead>
                 <tr>
                   <th className="gutter">#</th>
@@ -361,22 +466,31 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row, i) => (
-                  <tr key={i} className={focus?.[0] === i ? 'selected' : ''}>
-                    <td className="gutter">{(page - 1) * size + i + 1}</td>
-                    {row.map((v, j) => (
-                      <td
-                        key={j}
-                        title={v ?? 'NULL'}
-                        className={types[j] + (focus?.[0] === i && focus[1] === j ? ' focused' : '')}
-                        onClick={() => setFocus([i, j])}
-                        onDoubleClick={() => begin(row, j)}
-                      >
-                        {renderValue(v, grid.columns[j])}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
+                {top > 0 && <Spacer height={top} columns={grid.columns.length} />}
+                {visible.map((row, offset) => {
+                  const i = start + offset
+                  return (
+                    <tr
+                      key={i}
+                      aria-rowindex={virtual ? i + 2 : undefined}
+                      className={focus?.[0] === i ? 'selected' : ''}
+                    >
+                      <td className="gutter">{(page - 1) * size + i + 1}</td>
+                      {row.map((v, j) => (
+                        <td
+                          key={j}
+                          title={v ?? 'NULL'}
+                          className={types[j] + (focus?.[0] === i && focus[1] === j ? ' focused' : '')}
+                          onClick={() => setFocus([i, j])}
+                          onDoubleClick={() => begin(row, j)}
+                        >
+                          {renderValue(v, grid.columns[j])}
+                        </td>
+                      ))}
+                    </tr>
+                  )
+                })}
+                {bottom > 0 && <Spacer height={bottom} columns={grid.columns.length} />}
               </tbody>
             </table>
             {!rows.length && <div className="empty">暂无数据</div>}

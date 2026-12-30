@@ -17,9 +17,11 @@ import {
 import mysql from 'simple-icons/icons/mysql.svg'
 import postgres from 'simple-icons/icons/postgresql.svg'
 import sqlite from 'simple-icons/icons/sqlite.svg'
-import { drivers, type Driver, type Profile, type Target } from './model'
+import { drivers, type Driver, type Profile } from './model'
+import { filterHistory, type HistorySort, type HistoryStatus, type LogEntry } from './historyFilter'
 import { demo } from './api'
 
+export type { LogEntry }
 export const themes = { dark: '深海蓝', ink: '曜石黑', light: '晴空白', jade: '竹青绿' }
 export type Theme = keyof typeof themes
 
@@ -269,21 +271,141 @@ export function ProfileModal({
   )
 }
 
-export type LogEntry = Target & { sql: string; time: string; ok: boolean; ms: number }
-export function Header({
-  add,
-  query,
-  history,
-  restore,
-  profiles,
-  clear,
-}: {
-  add: () => void
-  query: () => void
+type HistoryProps = {
   history: LogEntry[]
   restore: (entry: LogEntry) => void
   profiles: Profile[]
   clear: () => void
+}
+
+const historySorts: Record<HistorySort, string> = {
+  recent: '最近执行',
+  timeAsc: '时间升序',
+  timeDesc: '时间降序',
+  durationAsc: '耗时升序',
+  durationDesc: '耗时降序',
+}
+
+function HistoryModal({ history, profiles, restore, clear, close }: HistoryProps & { close: () => void }) {
+  const [keyword, setKeyword] = useState('')
+  const [status, setStatus] = useState<HistoryStatus>('all')
+  const [sort, setSort] = useState<HistorySort>('recent')
+  const { rows, counts } = filterHistory(history, profiles, { keyword, status, sort })
+  const statuses: Record<HistoryStatus, string> = {
+    all: `全部 (${counts.all})`,
+    success: `成功 (${counts.success})`,
+    failure: `失败 (${counts.failure})`,
+  }
+
+  function resetFilters() {
+    setKeyword('')
+    setStatus('all')
+  }
+
+  return (
+    <Modal close={close} title="查询历史" wide>
+      <div className="pair modal-head">
+        <input
+          autoFocus
+          type="search"
+          className="grow"
+          aria-label="搜索 SQL 或连接名"
+          placeholder="搜索 SQL 或连接名"
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+        />
+        <div className="picker">
+          <span aria-hidden="true">{statuses[status]}</span>
+          <ChevronDown />
+          <select
+            aria-label="执行状态"
+            value={status}
+            onChange={(e) => setStatus(e.target.value as HistoryStatus)}
+          >
+            {Object.entries(statuses).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="picker">
+          <span aria-hidden="true">{historySorts[sort]}</span>
+          <ChevronDown />
+          <select
+            aria-label="历史排序"
+            title="最近执行按记录顺序排列，时间排序仅比较时分秒"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as HistorySort)}
+          >
+            {Object.entries(historySorts).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <button className="secondary" onClick={resetFilters} disabled={!keyword && status === 'all'}>
+          清除筛选
+        </button>
+      </div>
+      <div className="history">
+        {!counts.all ? (
+          <p className="empty">当前会话还没有执行过查询。</p>
+        ) : !rows.length ? (
+          <p className="empty">没有匹配的查询，请调整或清除筛选条件。</p>
+        ) : (
+          rows.map(({ entry, index, name = '未知连接', ms }) => (
+            <button
+              key={index}
+              onClick={() => {
+                restore(entry)
+                close()
+              }}
+            >
+              <small>
+                <Clock3 />
+                {entry.time} ·
+                <span className="col-name" title={name + ' / ' + entry.database}>
+                  {name} / {entry.database}
+                </span>
+                ·<span className={entry.ok ? 'ok' : 'error'}>{entry.ok ? '成功' : '失败'}</span>·{' '}
+                {ms === null ? '耗时未知' : ms + ' ms'}
+              </small>
+              <code>{entry.sql}</code>
+            </button>
+          ))
+        )}
+      </div>
+      <div className="actions">
+        <span role="status">
+          匹配 {rows.length} / {counts.all} 条
+        </span>
+        <span className="note">仅保留本次会话最近 50 条，点击在新标签打开。</span>
+        <span className="grow" />
+        <button
+          className="danger"
+          disabled={!counts.all}
+          onClick={() => {
+            resetFilters()
+            clear()
+          }}
+        >
+          <Trash2 />
+          清空全部历史
+        </button>
+      </div>
+    </Modal>
+  )
+}
+
+export function Header({
+  add,
+  query,
+  ...historyProps
+}: HistoryProps & {
+  add: () => void
+  query: () => void
 }) {
   const [theme, setTheme] = useState<Theme>(() => {
     const key = localStorage.getItem('qigo.theme') as Theme
@@ -352,37 +474,7 @@ export function Header({
       <button className="icon" title="使用帮助" onClick={() => setPopup('help')}>
         <CircleHelp />
       </button>
-      {popup === 'history' && (
-        <Modal close={close} title="查询历史" wide>
-          <div className="history">
-            {history.length === 0 ? (
-              <p>当前会话还没有执行过查询。</p>
-            ) : (
-              history.map((entry, i) => (
-                <button
-                  key={i}
-                  onClick={() => {
-                    restore(entry)
-                    close()
-                  }}
-                >
-                  <small>
-                    <Clock3 />
-                    {entry.time} · {profiles.find((p) => p.id === entry.id)?.name} / {entry.database} ·{' '}
-                    {entry.ok ? entry.ms + ' ms' : '失败'}
-                  </small>
-                  <code>{entry.sql}</code>
-                </button>
-              ))
-            )}
-          </div>
-          <div className="actions">
-            <span className="note">仅保留本次会话最近 50 条，点击在新标签打开。</span>
-            <span className="grow" />
-            <button onClick={clear}>清空历史</button>
-          </div>
-        </Modal>
-      )}
+      {popup === 'history' && <HistoryModal {...historyProps} close={close} />}
       {popup === 'help' && (
         <Modal close={close} title="使用帮助">
           <div className="guide">

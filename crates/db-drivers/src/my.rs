@@ -100,4 +100,8 @@ impl Session for Mysql {
         check_count(tx.affected_rows())?;
         tx.commit().map_err(error)
     }
+
+    fn is_connection_error(&self, message: &str) -> bool {
+        likely_connection_error(message)
+    }
 }

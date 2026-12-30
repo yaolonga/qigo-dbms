@@ -1,13 +1,20 @@
 //! Framework-independent connection registry, wire models and SQL generation.
+mod dialect;
+mod meta_cache;
+mod metadata;
 mod registry;
 mod sql;
 
+pub use dialect::{DatabaseKind, Dialect, Protocol};
+pub use meta_cache::{MetaCache, MetaCacheStats};
+pub use metadata::MetadataSql;
 pub use registry::*;
 use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MAX_ROWS: usize = 1000;
 
+/// Connection backends implemented by db-drivers. See [DatabaseKind] for SQL strategies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Driver {

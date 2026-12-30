@@ -255,6 +255,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "db-io"
+version = "0.1.0"
+
+[[package]]
+name = "db-mcp"
+version = "0.1.0"
+dependencies = [
+ "db-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "derive_utils"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

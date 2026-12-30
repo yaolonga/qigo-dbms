@@ -186,4 +186,8 @@ impl Session for Pg {
             tx.commit().await.map_err(pg_error)
         })
     }
+
+    fn is_connection_error(&self, message: &str) -> bool {
+        likely_connection_error(message)
+    }
 }

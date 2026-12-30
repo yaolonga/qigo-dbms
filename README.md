@@ -52,12 +52,89 @@ npm run tauri -- build
 
 ## 代码分层
 
+根 Cargo 工作区含 `db-core`、`db-drivers`、`db-io` 和 `db-mcp`，共用根目录的 `Cargo.lock` 和开发构建配置。`src-tauri` 保持独立。
+
 - `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新和方言分页 SQL。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
 - `crates/db-drivers` 对外提供同步入口 `db_drivers::run`。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
+- `crates/db-io` 提供流式导入导出和结构元数据转换，仅依赖标准库。
+- `crates/db-mcp` 提供 MCP 服务库和 stdio 程序，复用 `db-core` 的连接快照、请求与结果类型。
 - `src-tauri` 独立 Cargo 工程，管理应用配置目录、会话和四个 IPC 命令。数据库请求在阻塞线程运行，读取配置后释放注册表锁。根工作区无需桌面依赖，可直接嵌入 qigo 或单独测试。
 - `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。连接树在 `Sidebar.tsx`，查询和表标签在 `Workspace.tsx`，结果及编辑在 `Grid.tsx`。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
 
-## 验证记录 · 2026-12-30
+## 数据库方言策略
+
+`db-core` 已实现 `DatabaseKind::dialect()`，返回可复用的 `&dyn Dialect`。它提供协议族、建议端口、分页、标识符引用、元数据模板和类型映射说明。**桌面端仍只接入 MySQL、PostgreSQL 和 SQLite**。`Profile.driver` 继续使用原来的三种 `Driver`，保存的连接和端口保持不变。国产库暂未接入连接窗口、认证或结果解码。
+
+| 数据库 | 种类标识 | 协议或运行方式 | 默认端口 | 标识符引用 |
+| --- | --- | --- | ---: | --- |
+| MySQL | `mysql` | MySQL | 3306 | 反引号 |
+| PostgreSQL | `postgres` | PostgreSQL | 5432 | 双引号 |
+| SQLite | `sqlite` | 嵌入式，仅 main | 无 | 双引号 |
+| 达梦 DM | `dm` | DM 原生，需专用客户端 | 5236 | 双引号 |
+| 人大金仓 KingbaseES | `kingbasees` | PostgreSQL 兼容模式 | 54321 | 双引号 |
+| openGauss | `opengauss` | PostgreSQL 系 | 5432 | 双引号 |
+| GaussDB | `gaussdb` | PostgreSQL 系 | 8000 | 双引号 |
+| OceanBase | `oceanbase` | MySQL 租户，直连 OBServer | 2881 | 反引号 |
+| TiDB | `tidb` | MySQL 系 | 4000 | 反引号 |
+
+端口以部署参数为准。OceanBase 的 ODP 代理常用 2883，Oracle 租户不在此策略内。GaussDB 指 PG 系产品。兼容协议仍需逐版本核对认证、TLS、系统视图和权限。
+
+- `page_sql` 从第 1 页起算，每页 1–500 行，按复合主键次序排序，无主键时顺序不保证。达梦目标为支持 `OFFSET … ROWS FETCH NEXT … ROWS ONLY` 的 DM8 版本，其他策略用 `LIMIT … OFFSET …`。旧版 DM 未验证。
+- 模式和表名分别传入。受检接口 `quote_identifier`、`qualified`、分页与更新生成器拒绝空白名、控制字符、点号、星号、分号和 `--`，保留中文、内部空格并双写嵌入的引用符。此规则也限制了含上述特殊符号的实际对象名。
+- `metadata_sql()` 的 `databases`、`tables` 无参数。`columns`、`indexes` 使用 `table_params(&table)` 返回的原值绑定。PG 系用 `$1`、`$2` 绑定模式和表，DM 用两个 `?` 绑定所有者和表。MySQL 系在当前库、SQLite 在 main 下只绑定一个表名。DM 的 `V$DATABASE` 只返回当前库，对象按所有者区分。
+- `type_notes()` 给出显示建议。大整数和精确数值用文本保精度，保留 NULL 区别，二进制列按只读处理。PG 系保留 `format_type` 输出，MySQL 系保留 `COLUMN_TYPE`，DM 保留精度和小数位，SQLite 按实际存储类型读取。
+
+## MCP 服务
+
+构建后运行 `target/debug/db-mcp`，每行收发一条 JSON-RPC 2.0 消息。先发 `initialize`，再发不带 ID 的 `notifications/initialized`，随后用 `tools/list` 发现工具。stdout 仅写响应，stderr 单独写审计。单帧上限 1 MiB，含换行。握手示例及参数见 [MCP 接口说明](docs/parallel/db-mcp.md)。
+
+| 工具 | 用途 | 独立程序的默认行为 |
+| --- | --- | --- |
+| `list_connections` | 仅列出已授权连接 | 返回 `[]` |
+| `list_tables` | 列出默认库的表和视图 | 指定未授权连接时返回 `unauthorized` |
+| `describe_table` | 查看列和索引 | 同上 |
+| `run_query` | 按权限检查并执行单条 SQL | 同上，包括危险 SQL |
+
+**独立程序没有连接和授权，不读取桌面配置，不打开数据库。** 宿主需要实现 `Executor` 并显式授权，默认权限为只读。连接快照发生变化时会撤权，宿主在编辑、删除或仅修改密码时也应主动调用 `revoke`。授权通过后才检查 SQL。读写授权仍拦截 DROP、TRUNCATE、多语句及缺少外层 WHERE 的 DELETE、UPDATE。词法检查无法判断恒真条件或任意函数的副作用，接入真实驱动时还需数据库侧权限、资源与超时限制。
+
+## 导入导出库
+
+`db_io::Registry` 按格式选择 `Importer` 或 `Exporter`。导出可以借用 `Grid` 的列和行，导入按行回调。CSV、JSON 支持双向处理，保留重名列、空字符串和 NULL。SQL INSERT 和 XML 仅支持导出，xlsx 两个方向都返回 `Unsupported`。表结构可以导出为列和索引的元数据记录，尚不生成建表 DDL。详见 [格式约定和示例](docs/parallel/db-io.md)。
+
+目前通用导入导出 UI 和 IPC 尚未接入。现有界面的 CSV 导出仍只处理已加载的数据。真实驱动接入 MCP `Executor`、国产库连接和系统钥匙串待完成。连接池、虚拟滚动分别在独立工作树研发。
+
+## 根工作区整合验证 · 2026-12-30
+
+以下命令适用于本机已有项目缓存的环境，在仓库根目录执行。
+
+```bash
+export CARGO_HOME="$PWD/.local/cargo" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+cargo test --workspace --offline --locked
+cargo build --workspace --offline --locked
+cargo test -p db-mcp --test stdio --offline --locked
+cargo test -p db-mcp --lib --offline --locked policy_is_per_connection_and_runs_before_the_executor
+```
+
+| 检查 | 本轮实测 |
+| --- | --- |
+| 根锁与构建 | `cargo update --workspace --offline` 仅新增两个本地包，原 202 条包记录未变。四个成员离线锁定构建通过。MCP 库、二进制编译和 MCP、IO 的无依赖文档构建通过 `-D warnings` 检查。 |
+| 整包测试 | **79 项通过，0 失败，2 忽略**。db-core 17、db-drivers 3、db-io 31、db-mcp 28。忽略项为 MySQL、PostgreSQL 外部服务测试。 |
+| 独立 MCP 进程 | 协议 `2025-11-25`，8 帧输入、7 条响应、5 条审计。核对四工具、空列表和 4 次未授权拒绝。另验初始化顺序、版本回退、1 MiB 边界、超长帧、无效 UTF-8、NUL、通知和末行无换行恢复。 |
+| 临时假执行器进程 | 协议 `2025-06-18`，17 帧输入、16 条响应、17 条审计。四工具均有成功调用。9 次 SQL 策略拒绝、1 次未授权拒绝均未进入执行器，随后安全查询成功。 |
+| IO 互操作 | 临时程序直接链接工作区的 db-core 和 db-io。2 行合成 Grid 经 CSV、JSON 分别往返，保留重名列、NULL、空串、中文、CRLF 和 64 位整数文本。Structure 的列和索引转成 2 条 8 列 JSON 记录后回读通过。 |
+
+以上进程抽查和互操作检查不另计入 79 项。仅使用假数据及测试自动创建的临时 SQLite 库，未连接真实主机或已有数据库。未验收国产库、原生桌面、TLS 或安装包，未运行全量浏览器回归。
+
+## 方言层验证 · 2026-12-30（历史结果）
+
+| 检查 | 方言层历史结果 |
+| --- | --- |
+| `cargo test -p db-core --offline --locked` | 默认离线缓存缺少 serde。切换到项目已有的 `CARGO_HOME="$PWD/.local/cargo"` 后，6 项单元测试、10 项方言集成测试、1 项文档测试全部通过，共 17 项，0 失败、0 忽略。 |
+| Rust 构建 | `cargo build -p db-core --offline --locked` 通过。库编译和无依赖文档构建均通过 `-D warnings` 检查。当前工具链缺少 rustfmt 和 Clippy。 |
+| `npm run build` | TypeScript 检查和 Vite 7.3.8 生产构建通过，转换 1,790 个模块。 |
+| 离线 SQL 抽查 | sql.js 内存 SQLite 3.54.1 执行 4 条 SQLite 目录查询和第 2 页查询通过。另用模拟目录核对 4 条 DM、3 条 MySQL 系 SELECT 的筛选与顺序。未连接真实主机或数据库，未验收国产库、原生桌面或 TLS，未重跑浏览器回归。 |
+
+## v1 验证记录 · 2026-12-30（历史结果）
 
 | 检查 | 实际结果 |
 | --- | --- |
@@ -73,7 +150,7 @@ npm run tauri -- build
 
 ```bash
 npm run build
-cargo test -p db-core
+cargo test -p db-core --offline --locked
 cargo test --workspace --locked
 cargo check --manifest-path src-tauri/Cargo.toml
 npm run preview -- --host 127.0.0.1 --port 4173

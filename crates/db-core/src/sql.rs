@@ -1,9 +1,26 @@
 use crate::{Cell, Column, Driver, Edit, Result, Structure, Table};
 
+// The builder accepts a single name, never a path, wildcard or SQL fragment.
+// Spaces inside names, non-ASCII characters and escaped delimiters are valid.
+pub(crate) fn validate_identifier(name: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.chars().any(char::is_control)
+        || name.contains(['.', '*', ';'])
+        || name.contains("--")
+    {
+        return Err("标识符无效，请分别提供模式名、表名或列名".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn quote(q: char, name: &str) -> String {
+    format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
+}
+
 impl Driver {
+    /// Legacy escaping API. Use Dialect::quote_identifier for checked input.
     pub fn quote(self, name: &str) -> String {
-        let q = if self == Driver::Mysql { '`' } else { '"' };
-        format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
+        quote(self.dialect().quote_char(), name)
     }
 
     pub fn qualified(self, table: &Table) -> String {
@@ -30,24 +47,7 @@ impl Driver {
         page: u32,
         size: u32,
     ) -> Result<String> {
-        if page == 0 || !(1..=500).contains(&size) {
-            return Err("页码或分页大小无效".into());
-        }
-        let keys = structure
-            .keys()
-            .iter()
-            .map(|c| self.quote(&c.name))
-            .collect::<Vec<_>>();
-        let order = if keys.is_empty() {
-            String::new()
-        } else {
-            format!(" ORDER BY {}", keys.join(", "))
-        };
-        let offset = u64::from(page - 1) * u64::from(size);
-        Ok(format!(
-            "SELECT * FROM {}{order} LIMIT {size} OFFSET {offset}",
-            self.qualified(table)
-        ))
+        self.dialect().page_sql(table, structure, page, size)
     }
 
     /// Column and key names are checked against a fresh server-side schema.
@@ -57,6 +57,7 @@ impl Driver {
         structure: &Structure,
         edit: &Edit,
     ) -> Result<(String, Vec<Cell>)> {
+        let dialect = self.dialect();
         let column = structure
             .columns
             .iter()
@@ -82,15 +83,15 @@ impl Driver {
             values.push(Some(value.clone()));
             conditions.push(format!(
                 "{} = {}",
-                self.quote(&key.name),
+                dialect.quote_identifier(&key.name)?,
                 self.parameter(values.len())
             ));
         }
         Ok((
             format!(
                 "UPDATE {} SET {} = {} WHERE {}",
-                self.qualified(table),
-                self.quote(&column.name),
+                dialect.qualified(table)?,
+                dialect.quote_identifier(&column.name)?,
                 self.parameter(1),
                 conditions.join(" AND ")
             ),

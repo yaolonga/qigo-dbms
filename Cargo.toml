@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/db-core", "crates/db-drivers"]
+members = [
+    "crates/db-core",
+    "crates/db-drivers",
+    "crates/db-io",
+    "crates/db-mcp",
+]
 exclude = ["src-tauri"]
 resolver = "2"
 
