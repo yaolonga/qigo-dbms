@@ -46,28 +46,49 @@ npm run tauri -- build
 | 浏览 | 按需加载数据库和表，搜索已加载的树节点，手动刷新。PostgreSQL 表名包含模式。连接状态来自最近的目录加载结果。 |
 | 表数据 | 默认每页 50 行，支持 10、20、50、100、200 行。按完整主键排序，执行 COUNT、LIMIT 和 OFFSET。无主键时只读，跨页顺序由数据库决定。 |
 | 编辑 | 双击普通单元格，支持空字符串和可空列的 NULL。驱动重新读取元数据，校验列和所有主键，引用标识符并绑定参数。事务内检查恰好命中一行，异常时回滚。视图、主键、生成列和不支持的二进制类型只读。并发修改没有版本冲突检测。 |
-| SQL | 多标签、语法高亮、格式化、拖动分隔条、Ctrl / ⌘ + Enter 执行选区或全文。显示结果、错误、耗时和影响行数。请求从 `db-drivers` 连接池借出并归还会话，事务型编辑独立提交或回滚。连接池不会主动清理跨请求的临时表或 `SET` 状态，应用不要依赖会话状态。一次建议执行一条语句，原生 SQLite 要求单条，其他驱动多结果仅展示最后一组。 |
-| 结果 | 查询最多保留 1,000 行，超过会提示。此限制不会限制服务器的实际执行开销。列头排序、筛选和 CSV 导出作用于已加载的查询结果或当前表页。查询结果筛选或排序后超过 200 行时只挂载当前页的虚拟窗口，表数据仍只包含服务端返回的当前页。结果集只读。 |
+| SQL | 多标签、语法高亮、按方言格式化选区或全文、拖动分隔条。Ctrl / ⌘ + Enter 运行选区或全文，显示结果、错误、耗时和影响行数。一次建议执行一条语句，原生 SQLite 要求单条，其他驱动多结果仅展示最后一组。 |
+| 结果 | 查询结果只读，最多保留 1,000 行，超过会提示。行数上限不能保证降低服务器的执行开销。支持列头排序、筛选、列统计、复制单元格或整行、导出 CSV。 |
 | 表结构 | 查看字段名、类型、可空性、主键次序、索引名、唯一性、字段或定义。 |
 | 查询历史 | 当前窗口保留最近 50 条，可按 SQL 或当前连接名做大小写不敏感的字面搜索，再筛选成功或失败，并按最近执行、时刻或耗时稳定排序。点击记录会在原连接和数据库下新建查询标签，关闭弹窗后筛选和排序重置。 |
 
+### SQL 格式化
+
+在查询标签点击「格式化」，编辑器按当前 MySQL、PostgreSQL 或 SQLite 方言排版，关键字大写，每层缩进两空格。只处理 CodeMirror 的主选区，主选区为空时处理全文。可单独撤销，格式化不会执行查询或写入历史。
+
+选区仅含空白或注释、边界切入字符串、引用标识符或注释时保留原文。遇到未闭合引号、解析失败或重复排版结果不稳定时也保留原文。格式化不校验 SQL 能否执行。详见 [选区与方言规则](docs/parallel/sql-format.md)。
+
+**SQLite 用户需注意别名大小写。** 若 `AS first` 与 `FROM` 之间有行注释或块注释，格式化可能将结果列名改为 `FIRST`。需保留大小写时可写成 `AS "first"`。
+
+### 列统计与整行复制
+
+点击单元格或用方向键移动焦点，在工具栏点击「列统计」查看行数、NULL 数、数值个数、最小值、最大值、平均值和最长文本长度。统计和复制都在本地完成，不会请求更多数据。
+
+| 视图 | 列统计与 CSV 的范围 | 整行复制 |
+| --- | --- | --- |
+| 查询结果 | 已加载结果经筛选和排序后的全部行，跨本地分页。截断的行不计入。 | 当前页的焦点行 |
+| 表数据 | 服务端返回的当前页经筛选和排序后的行。 | 当前页的焦点行 |
+
+- 空串、空白和文本 `NULL` 不计入 NULL。长度按原文的 Unicode 码点计。极值和平均值只统计有限十进制数（含科学计数法），无数值时显示「—」。双精度计算可能舍入大整数或高精度小数。
+- 页脚「整行 TSV」用制表符分隔，必要时用双引号转义。「整行 JSON」用 `columns` 和 `rows` 数组保留列序和重名列。Ctrl / ⌘ + C 默认复制焦点单元格，有文本选区时复制选区。
+- 复制保留原始文本，数据库 NULL 会变成文本 `NULL`（JSON 中为 `"NULL"`），与同名字符串无法区分。界面导出 CSV 时 NULL 为空字段。将不可信 TSV 粘贴到电子表格时请按文本导入。详见 [统计与复制约定](docs/parallel/grid-stats.md)。
+
 ### 性能与交互功能状态
 
-- **连接池（已接入驱动入口）**：`db_drivers::run` 按驱动、地址、端口、用户名、目标库、TLS 和进程内密码区分池键。每键最多 4 个、全局最多 16 个会话，空闲 5 分钟在下次借出时回收。常见传输错误会丢弃会话并只重连一次，普通 SQL 错误不会误剔除健康会话。SQLite 按文件路径复用，`:memory:` 仍被配置校验拒绝。连接池未接入真实主机验收。
+- **连接池（已接入驱动入口）**　`db_drivers::run` 按驱动、地址、端口、用户名、目标库、TLS 和进程内密码区分池键。每键最多 4 个、全局最多 16 个会话，空闲 5 分钟在下次借出时回收。常见传输错误会丢弃会话并只重连一次，普通 SQL 错误不会误剔除健康会话。SQLite 按文件路径复用，`:memory:` 仍被配置校验拒绝。连接池不会主动清理临时表或 `SET` 状态，应用不要依赖跨请求的会话状态。连接池尚未在真实主机验收。
 - **查询历史筛选与排序（已接入前端 UI）**：`查询历史` 弹窗提供 SQL 或连接名字面搜索、成功/失败筛选和稳定排序，计数取完整的 50 条窗口，未知或异常耗时排在末尾。数据只存在当前窗口，不写入持久化存储。
-- **虚拟滚动网格（已接入前端 UI）**：`DataGrid` 在查询结果超过 200 行时按当前页计算可见区间和上下占位，保留筛选、排序、复制、导航、编辑草稿和 CSV 导出的完整数据语义。表数据正常情况下最多加载 200 行服务端页，因此不会因数据库总行数直接启用虚拟滚动。
+- **虚拟滚动网格（已接入前端 UI）**　筛选后的查询结果超过 200 行时，`DataGrid` 只挂载当前页的可见窗口和占位行。焦点行滚出窗口后仍可复制，统计和 CSV 的范围不变。表数据每页最多 200 行，数据库总行数不会直接触发虚拟滚动。
 - **元数据缓存（仅 `db-core` crate 层）**：`db_core::MetaCache` 提供按连接 ID、数据库、表和视图标志区分的有界 LRU、TTL、快照和连接失效接口。它不保存连接配置、密码、会话、行数据或查询结果，当前尚未接入 `db-drivers`、Registry、IPC 或前端，应用运行时元数据请求仍按原流程执行。
 
 ## 代码分层
 
 根 Cargo 工作区含 `db-core`、`db-drivers`、`db-io` 和 `db-mcp`，共用根目录的 `Cargo.lock` 和开发构建配置。`src-tauri` 保持独立。
 
-- `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新、方言分页 SQL 和尚未接入调用链的 `MetaCache`。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
+- `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新和方言分页 SQL。建表 DDL 生成器和 `MetaCache` 目前仅提供库接口。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
 - `crates/db-drivers` 对外提供同步入口 `db_drivers::run` 和进程内会话池。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
 - `crates/db-io` 提供流式导入导出和结构元数据转换，仅依赖标准库。
 - `crates/db-mcp` 提供 MCP 服务库和 stdio 程序，复用 `db-core` 的连接快照、请求与结果类型。
 - `src-tauri` 独立 Cargo 工程，管理应用配置目录、会话和四个 IPC 命令。数据库请求在阻塞线程运行，读取配置后释放注册表锁。根工作区无需桌面依赖，可直接嵌入 qigo 或单独测试。
-- `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。连接树在 `Sidebar.tsx`，查询和表标签在 `Workspace.tsx`，查询历史筛选在 `historyFilter.ts` 与 `ui.tsx`，结果及虚拟滚动网格在 `Grid.tsx` 与 `virtualGrid.ts`。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
+- `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。连接树在 `Sidebar.tsx`，查询和表标签在 `Workspace.tsx`，编辑器按需加载 `sqlFormat.ts`。查询历史筛选在 `historyFilter.ts` 与 `ui.tsx`。`Grid.tsx` 调用 `gridStats.ts` 统计与复制，调用 `virtualGrid.ts` 计算虚拟窗口。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
 
 ## 数据库方言策略
 
@@ -92,9 +113,17 @@ npm run tauri -- build
 - `metadata_sql()` 的 `databases`、`tables` 无参数。`columns`、`indexes` 使用 `table_params(&table)` 返回的原值绑定。PG 系用 `$1`、`$2` 绑定模式和表，DM 用两个 `?` 绑定所有者和表。MySQL 系在当前库、SQLite 在 main 下只绑定一个表名。DM 的 `V$DATABASE` 只返回当前库，对象按所有者区分。
 - `type_notes()` 给出显示建议。大整数和精确数值用文本保精度，保留 NULL 区别，二进制列按只读处理。PG 系保留 `format_type` 输出，MySQL 系保留 `COLUMN_TYPE`，DM 保留精度和小数位，SQLite 按实际存储类型读取。
 
+### 建表 DDL（仅 `db-core`）
+
+通过 `DatabaseKind::dialect()` 或 `Driver::dialect()` 取得方言，调用 `create_table_sql(&table, &columns)` 生成一条不带末尾分号的 `CREATE TABLE`。仅生成 SQL 文本，尚未接入驱动、IPC 或建表界面。九种数据库共用上述四组方言策略，国产库实机语法尚未验收。
+
+- 调用方需提供 `Table` 和一组 `DdlColumn`，显式选用逻辑类型 `DdlType` 和可选的字面量默认值 `DdlDefault`。生成器校验并引用标识符，拒绝视图、空列集、重复列名、非法长度或精度。复合主键按从 1 开始的连续序号生成。
+- 每表至多一列整数自增，不能指定默认值。MySQL 系要求该列排在主键首位，PG 系用 `SERIAL` 或 `BIGSERIAL`，SQLite 要求单列整数主键，达梦暂不支持自增。
+- 原库 `Structure` 缺少默认值和自增信息，无法直接还原建表语句。普通索引、外键、生成列和任意默认表达式尚不支持。详见 [DDL 示例与类型映射](docs/parallel/ddl-gen.md)。
+
 ## MCP 服务
 
-构建后运行 `target/debug/db-mcp`，每行收发一条 JSON-RPC 2.0 消息。先发 `initialize`，再发不带 ID 的 `notifications/initialized`，随后用 `tools/list` 发现工具。stdout 仅写响应，stderr 单独写审计。单帧上限 1 MiB，含换行。握手示例及参数见 [MCP 接口说明](docs/parallel/db-mcp.md)。
+MCP 尚未接入真实数据库驱动。构建后运行 `target/debug/db-mcp`，每行收发一条 JSON-RPC 2.0 消息。先发 `initialize`，再发不带 ID 的 `notifications/initialized`，随后用 `tools/list` 发现工具。stdout 仅写响应，stderr 单独写审计。单帧上限 1 MiB，含换行。握手示例及参数见 [MCP 接口说明](docs/parallel/db-mcp.md)。
 
 | 工具 | 用途 | 独立程序的默认行为 |
 | --- | --- | --- |
@@ -107,34 +136,59 @@ npm run tauri -- build
 
 ## 导入导出库
 
-`db_io::Registry` 按格式选择 `Importer` 或 `Exporter`。导出可以借用 `Grid` 的列和行，导入按行回调。CSV、JSON 支持双向处理，保留重名列、空字符串和 NULL。SQL INSERT 和 XML 仅支持导出，xlsx 两个方向都返回 `Unsupported`。表结构可以导出为列和索引的元数据记录，尚不生成建表 DDL。详见 [格式约定和示例](docs/parallel/db-io.md)。
+**界面目前只提供已加载数据的 CSV 文件导出。** 通用导入导出 UI 和 IPC 尚未接入。以下能力由 `db_io::Registry::default()` 提供，导出可以借用 `Grid` 的列和行，导入按行回调。
 
-目前通用导入导出 UI 和 IPC 尚未接入。现有界面的 CSV 导出仍只处理已加载的数据，xlsx 两个方向仍不支持。`db-drivers` 的连接池、查询历史筛选和虚拟滚动已经合入当前工作区，元数据缓存仍只在 `db-core` crate 层。MCP `Executor` 尚未接入真实驱动，国产库连接和系统钥匙串待完成。
+| 格式 | 导出 | 导入 | 数据约定 |
+| --- | --- | --- | --- |
+| CSV | 支持 | 支持 | 裸空字段为 NULL，`""` 为空字符串。 |
+| JSON | 支持 | 支持 | 位置数组保留重名列与列序，NULL 导出为 JSON `null`。 |
+| SQL | 仅 INSERT | 不支持 | 每行生成一条 INSERT，需指定目标表，不执行脚本。 |
+| XML | 支持 | 不支持 | 按位置写出列和单元格，区分 NULL 与空串。 |
+| xlsx | 支持 | 待实现 | 单工作表 `Sheet1`，首行为表头，后续数据逐行写入。 |
 
-## 根工作区整合验证 · 2026-12-30
+`db_io::structure` 可将列和索引导出为元数据记录。索引定义按文本保存，建表 DDL 由 `db-core` 单独生成。[原有格式约定与示例](docs/parallel/db-io.md) 中的 xlsx 占位说明已过时，当前行为见 [xlsx 导出说明](docs/parallel/xlsx-export.md)。
 
-以下命令适用于本机已有项目缓存的环境，在仓库根目录执行。
+**xlsx 仅支持库层导出，导入待实现。** 默认注册表为 xlsx 注册了导出器，导入返回 `Unsupported`。工作簿使用无压缩 ZIP，最多 16,384 列、1,048,576 行（含表头，最多 1,048,575 条数据）。有列无数据会保留表头，零列返回 `Unsupported`，非法 XML 控制字符会中止导出。调用方应丢弃失败时的部分输出。
+
+符合 JSON 数字语法的值写入数值单元格，`001` 等文本保留前导零。NULL 写为空单元格，空字符串写为内联文本。电子表格软件可能舍入长数字，尚未用 Excel 或 LibreOffice 实机打开验收。
+
+## 第二十轮四功能整合验证 · 2026-12-30
+
+Session 5 在 `main@1d338e0` 上核对四个合并提交并复验。列统计、整行复制和 SQL 格式化已接入前端。xlsx 导出和建表 DDL 分别由 `db-io` 和 `db-core` 提供库接口。以下命令使用项目已有的依赖和离线缓存，在根目录串行执行。构建输出写入独立临时目录，避免覆盖共享的 `dist`。
 
 ```bash
+(
+set -e
+export PATH="$HOME/workspace/tools/node/bin:$PATH"
 export CARGO_HOME="$PWD/.local/cargo" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 CARGO_NET_OFFLINE=true TMPDIR="$PWD/target/tmp"
+export GOMAXPROCS=1 RAYON_NUM_THREADS=1 UV_THREADPOOL_SIZE=1 npm_config_offline=true
 mkdir -p "$TMPDIR"
 cargo test --workspace --offline --locked
-cargo build --workspace --offline --locked
-cargo test -p db-mcp --test stdio --offline --locked
-cargo test -p db-mcp --lib --offline --locked policy_is_per_connection_and_runs_before_the_executor
+for file in scripts/test-{grid-stats,sql-format,history-filter,virtual-grid}.mjs; do
+  node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec "$file"
+done
+out=$(mktemp -d "$TMPDIR/session5-vite.XXXXXXXX")
+npm run build -- --configLoader runner --outDir "$out"
+)
 ```
 
 | 检查 | 本轮实测 |
 | --- | --- |
-| 根锁与构建 | `cargo test --workspace --offline --locked` 使用项目缓存和单并发通过，四个成员均完成编译和测试。此前的工作区构建、MCP 二进制编译及 MCP、IO 无依赖文档构建也通过 `-D warnings` 检查。 |
-| 整包测试 | **95 项通过，0 失败，2 忽略**。db-core 29（7 单元、10 方言、10 缓存集成、2 文档）、db-drivers 7（5 单元、2 SQLite 集成）、db-io 31、db-mcp 28。忽略项为 MySQL、PostgreSQL 外部服务测试。 |
-| Node 功能脚本 | `test-history-filter.mjs` **15 项通过**，`test-virtual-grid.mjs` **9 项通过**，合计 24 项，0 失败、0 跳过。仅使用假数据，Node 22.14.0 的类型剥离功能输出实验性提示。 |
-| `npm run build` | TypeScript 检查通过，Vite 7.3.8 转换 **1,792 个模块**，本轮构建耗时 **6.78 秒**。 |
+| Rust 工作区 | **118 项通过，0 失败，2 忽略**。db-core 48（含 18 项 DDL 集成测试）、db-drivers 7、db-io 35（含 4 项 xlsx 集成测试）、db-mcp 28。默认忽略 MySQL、PostgreSQL 外部服务测试。 |
+| Node 功能脚本 | **72 项通过，0 失败，0 跳过**。列统计与整行复制 16、SQL 格式化 32、查询历史 15、虚拟滚动 9。Node.js 22.14.0 提示类型剥离仍为实验功能。 |
+| `npm run build` | `tsc --noEmit` 通过。Vite 7.3.8 转换 **1,794 个模块**，耗时 **6.25 秒**，生成独立的 `sqlFormat` 模块。 |
+
+另用合成数据抽查 xlsx 行列边界和 ZIP 内容，5 个条目均通过 `unzip -t`。用 sql.js 内存库复现了上文的 SQLite 别名问题。抽查独立于正式测试，详见 [Session 5 交接](HANDOFF.md)。
+
+本轮仅使用假数据和临时 SQLite 库，未连接真实主机或已有数据库。国产库、MCP 真实驱动、原生桌面、TLS 和安装包均未验收，未运行全量浏览器回归。
+
+### 工作区整合抽查（历史结果）
+
+| 检查 | 此前实测，本轮未重跑 |
+| --- | --- |
 | 独立 MCP 进程 | 协议 `2025-11-25`，8 帧输入、7 条响应、5 条审计。核对四工具、空列表和 4 次未授权拒绝。另验初始化顺序、版本回退、1 MiB 边界、超长帧、无效 UTF-8、NUL、通知和末行无换行恢复。 |
 | 临时假执行器进程 | 协议 `2025-06-18`，17 帧输入、16 条响应、17 条审计。四工具均有成功调用。9 次 SQL 策略拒绝、1 次未授权拒绝均未进入执行器，随后安全查询成功。 |
 | IO 互操作 | 临时程序直接链接工作区的 db-core 和 db-io。2 行合成 Grid 经 CSV、JSON 分别往返，保留重名列、NULL、空串、中文、CRLF 和 64 位整数文本。Structure 的列和索引转成 2 条 8 列 JSON 记录后回读通过。 |
-
-以上进程抽查和互操作检查不另计入 95 项。仅使用假数据及测试自动创建的临时 SQLite 库，未连接真实主机或已有数据库。未验收国产库、MCP 真实驱动、原生桌面、TLS 或安装包，未运行全量浏览器回归。
 
 ## 方言层验证 · 2026-12-30（历史结果）
 

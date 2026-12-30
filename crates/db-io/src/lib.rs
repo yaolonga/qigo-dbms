@@ -141,6 +141,7 @@ impl Default for Registry {
         registry.register_exporter("xlsx", Xlsx);
         registry.register_importer("csv", Csv);
         registry.register_importer("json", Json);
+        registry.register_importer("xlsx", Xlsx);
         registry
     }
 }

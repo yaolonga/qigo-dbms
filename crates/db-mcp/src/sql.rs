@@ -36,9 +36,13 @@ fn quoted(bytes: &[u8], mut i: usize) -> Result<usize, Denial> {
 }
 
 fn block_comment(bytes: &[u8]) -> Result<usize, Denial> {
-    // MySQL and MariaDB executable comments, optimizer hints and nested
-    // comments cannot safely be discarded as whitespace across dialects.
-    if bytes.starts_with(b"/*!") || bytes.starts_with(b"/*M!") || bytes.starts_with(b"/*+") {
+    // MySQL, MariaDB and TiDB executable comments, optimizer hints and
+    // nested comments cannot safely be discarded across dialects.
+    if bytes.starts_with(b"/*!")
+        || bytes.starts_with(b"/*M!")
+        || bytes.starts_with(b"/*T!")
+        || bytes.starts_with(b"/*+")
+    {
         return Err(Unsupported);
     }
     for (i, pair) in bytes[2..].windows(2).enumerate() {
@@ -55,13 +59,17 @@ fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
 }
 
-#[derive(Default)]
-enum Previous {
-    #[default]
-    Other,
-    Dot,
-    QuotedFunction,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token<'a> {
+    Word(&'a str),
+    Quoted(&'a str),
+    // Length in tokens, including both parentheses. This lets policy checks
+    // skip a whole group without recursion or rescanning its contents.
+    Open(usize),
+    Symbol(u8),
 }
+
+use Token::*;
 
 fn blocked_function(word: &str) -> bool {
     matches!(
@@ -71,25 +79,18 @@ fn blocked_function(word: &str) -> bool {
     )
 }
 
-pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), Denial> {
-    if sql.contains(['\0', '\u{feff}']) {
-        return Err(Unsupported);
-    }
-    let upper = sql.to_ascii_uppercase();
+/// Keep comments as token boundaries. Only a single final semicolon is optional.
+fn tokenize(upper: &str, driver: Driver) -> Result<Vec<Token<'_>>, Denial> {
     let bytes = upper.as_bytes();
+    let mut tokens = Vec::new();
+    let mut opens = Vec::new();
     let mut i = 0;
-    let mut depth = 0usize;
     let mut ended = false;
-    let mut statement = None;
-    let mut top_select = false;
-    let mut top_where = false;
-    let mut predicate = false;
-    let mut previous = Previous::Other;
 
     while i < bytes.len() {
         let rest = &bytes[i..];
         let byte = rest[0];
-        if byte.is_ascii_whitespace() {
+        if byte.is_ascii_whitespace() || byte == b'\x0b' {
             i += 1;
             continue;
         }
@@ -98,12 +99,15 @@ pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), De
             continue;
         }
         if rest.starts_with(b"--") || (byte == b'#' && driver == Driver::Mysql) {
-            if driver == Driver::Mysql && byte == b'-'
+            if driver == Driver::Mysql
+                && byte == b'-'
                 && !rest.get(2).is_some_and(u8::is_ascii_whitespace)
             {
                 return Err(Unsupported);
             }
-            i += rest.iter().position(|&b| b == b'\n' || (driver == Driver::Postgres && b == b'\r'))
+            i += rest
+                .iter()
+                .position(|&b| b == b'\n' || (driver == Driver::Postgres && b == b'\r'))
                 .unwrap_or(rest.len());
             continue;
         }
@@ -111,16 +115,12 @@ pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), De
             return Err(MultipleStatements);
         }
         if byte == b';' {
-            if depth != 0 || statement.is_none() {
+            if !opens.is_empty() || tokens.is_empty() {
                 return Err(Unsupported);
             }
             ended = true;
             i += 1;
             continue;
-        }
-        let prior = std::mem::take(&mut previous);
-        if top_where {
-            predicate = true;
         }
         if word_byte(byte) {
             let start = i;
@@ -128,43 +128,13 @@ pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), De
                 i += 1;
             }
             let word = &upper[start..i];
-            if matches!(word, "DROP" | "TRUNCATE") {
-                return Err(Destructive);
+            // Non-ASCII identifiers are valid. Do not guess whether a server
+            // treats a non-ASCII space within one as a keyword separator.
+            if !word.is_ascii() && word.chars().any(char::is_whitespace) {
+                return Err(Unsupported);
             }
-            if statement.is_none() {
-                match word {
-                    "SELECT" | "WITH" => {}
-                    "INSERT" | "UPDATE" | "DELETE" if read_only => return Err(ReadOnly),
-                    "INSERT" | "UPDATE" | "DELETE" => {}
-                    _ => return Err(Unsupported),
-                }
-                statement = Some(word);
-                continue;
-            }
-            match word {
-                // Also check CTEs, subqueries, SELECT INTO and locking reads.
-                "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "LOCK" | "FOR"
-                | "OUTFILE" | "DUMPFILE" => {
-                    return Err(Unsupported);
-                }
-                _ if blocked_function(word) => return Err(Unsupported),
-                "INTO" if statement != Some("INSERT") => return Err(Unsupported),
-                "SELECT" if depth == 0 => top_select = true,
-                "RETURNING" if depth == 0 && !predicate
-                    && matches!(statement, Some("UPDATE" | "DELETE")) => {
-                    return Err(MissingWhere);
-                }
-                // A qualified field such as t.where is not a filter.
-                "WHERE" if depth == 0 && !matches!(prior, Previous::Dot) => {
-                    top_where = true;
-                    predicate = false;
-                }
-                _ => {}
-            }
+            tokens.push(Word(word));
             continue;
-        }
-        if statement.is_none() {
-            return Err(Unsupported);
         }
         match byte {
             b'\'' | b'"' | b'`' | b'[' => {
@@ -174,37 +144,184 @@ pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), De
                     return Err(Unsupported);
                 }
                 let end = quoted(bytes, i)?;
-                if blocked_function(&upper[i + 1..end - 1]) {
-                    previous = Previous::QuotedFunction;
-                }
+                tokens.push(Quoted(&upper[i + 1..end - 1]));
                 i = end;
             }
-            b'.' => {
-                previous = Previous::Dot;
-                i += 1;
-            }
-            b'(' if matches!(prior, Previous::QuotedFunction) => return Err(Unsupported),
             b'(' => {
-                depth += 1;
+                opens.push(tokens.len());
+                tokens.push(Open(0));
                 i += 1;
             }
             b')' => {
-                depth = depth.checked_sub(1).ok_or(Unsupported)?;
+                let start = opens.pop().ok_or(Unsupported)?;
+                tokens.push(Symbol(byte));
+                tokens[start] = Open(tokens.len() - start);
                 i += 1;
             }
-            b':' if driver == Driver::Postgres && rest.starts_with(b"::") => i += 2,
-            b',' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>'
-            | b'!' | b'|' | b'&' | b'~' | b'^' => i += 1,
+            b':' if driver == Driver::Postgres && rest.starts_with(b"::") => {
+                tokens.push(Symbol(byte));
+                i += 2;
+            }
+            b'.' | b',' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>'
+            | b'!' | b'|' | b'&' | b'~' | b'^' => {
+                tokens.push(Symbol(byte));
+                i += 1;
+            }
             // No bind markers, dollar quotes, backslashes or unknown delimiters.
             _ => return Err(Unsupported),
         }
     }
 
-    match statement {
-        None => Err(Unsupported),
-        _ if depth != 0 => Err(Unsupported),
-        Some("WITH") if !top_select => Err(Unsupported),
-        Some("UPDATE" | "DELETE") if !predicate => Err(MissingWhere),
+    if !opens.is_empty() {
+        return Err(Unsupported);
+    }
+    Ok(tokens)
+}
+
+/// Only remove parentheses whose matching close ends the entire expression.
+fn unwrapped<'a>(mut tokens: &'a [Token<'a>]) -> &'a [Token<'a>] {
+    while matches!(tokens.first(), Some(Open(n)) if *n == tokens.len()) {
+        tokens = &tokens[1..tokens.len() - 1];
+    }
+    tokens
+}
+
+/// Require a read query at each CTE boundary. A SELECT somewhere after WITH
+/// could instead be the source of a write. Nested groups are checked separately.
+fn check_with(mut tail: &[Token<'_>]) -> Result<(), Denial> {
+    tail = tail.strip_prefix(&[Word("RECURSIVE")]).unwrap_or(tail);
+    loop {
+        let [Word(_) | Quoted(_), rest @ ..] = tail else {
+            return Err(Unsupported);
+        };
+        // Optional column list after the CTE name.
+        tail = match rest {
+            [Open(n), ..] => &rest[*n..],
+            _ => rest,
+        };
+        tail = tail.strip_prefix(&[Word("AS")]).ok_or(Unsupported)?;
+        tail = match tail {
+            [Word("NOT"), Word("MATERIALIZED"), rest @ ..]
+            | [Word("MATERIALIZED"), rest @ ..] => rest,
+            _ => tail,
+        };
+        let [Open(n), ..] = tail else {
+            return Err(Unsupported);
+        };
+        let query = unwrapped(&tail[1..n - 1]);
+        if !matches!(query.first(), Some(Word("SELECT" | "VALUES" | "WITH"))) {
+            return Err(Unsupported);
+        }
+        tail = &tail[*n..];
+        if let [Symbol(b','), rest @ ..] = tail {
+            tail = rest;
+        } else {
+            return match unwrapped(tail).first() {
+                Some(Word("SELECT")) => Ok(()),
+                _ => Err(Unsupported),
+            };
+        }
+    }
+}
+
+/// INTO can only introduce the INSERT target, never a SELECT destination.
+fn insert_prefix(prefix: &[Token<'_>]) -> bool {
+    matches!(
+        prefix,
+        [] | [Word("IGNORE" | "LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY")]
+            | [Word("LOW_PRIORITY" | "DELAYED" | "HIGH_PRIORITY"), Word("IGNORE")]
+            | [Word("OR"), Word("ABORT" | "FAIL" | "IGNORE" | "ROLLBACK")]
+    )
+}
+
+/// Scan every level, including subqueries, even when the outer command can write.
+fn check_body(command: &str, body: &[Token<'_>]) -> Result<(), Denial> {
+    let mut awaiting_source = command == "INSERT";
+    for (i, token) in body.iter().enumerate() {
+        match token {
+            Word("DROP" | "TRUNCATE") => return Err(Destructive),
+            Word(
+                "CREATE" | "ALTER" | "RENAME" | "GRANT" | "REVOKE" | "INSERT" | "UPDATE"
+                | "DELETE" | "MERGE" | "LOCK" | "FOR" | "OUTFILE" | "DUMPFILE",
+            ) => return Err(Unsupported),
+            Word("INTO") if command != "INSERT" || !insert_prefix(&body[..i]) => {
+                return Err(Unsupported);
+            }
+            // INSERT INTO target WITH ... SELECT is also a CTE boundary.
+            // Later WITHs can be part of expressions such as WITH TIME ZONE.
+            Word("WITH") if awaiting_source => {
+                check_with(&body[i + 1..])?;
+                awaiting_source = false;
+            }
+            Word("SELECT" | "VALUES" | "SET") => awaiting_source = false,
+            // REPLACE(...) is also a scalar string function.
+            Word("REPLACE") if !matches!(body.get(i + 1), Some(Open(_))) => {
+                return Err(Unsupported);
+            }
+            Word(name) if blocked_function(name) => return Err(Unsupported),
+            Quoted(name) if blocked_function(name) && matches!(body.get(i + 1), Some(Open(_))) => {
+                return Err(Unsupported);
+            }
+            Open(n) => {
+                if let [Word("WITH"), tail @ ..] = &body[i + 1..i + n - 1] {
+                    check_with(tail)?;
+                    awaiting_source = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Only a nonempty outer predicate counts. Ignore qualified names and whole
+/// subqueries, and stop at clauses that follow the filter.
+fn has_filter(body: &[Token<'_>]) -> bool {
+    let mut i = 0;
+    let mut after_where = false;
+    while i < body.len() {
+        match body[i] {
+            Open(n) if !after_where => {
+                i += n;
+                continue;
+            }
+            Word(_) if i > 0 && body[i - 1] == Symbol(b'.') => {}
+            Word("RETURNING" | "ORDER" | "LIMIT") => return false,
+            Word("WHERE" | "AND" | "OR") if after_where => return false,
+            Word("WHERE") => after_where = true,
+            Open(_) | Word("NOT") | Symbol(b'+' | b'-' | b'!' | b'~') => {}
+            Word(_) | Quoted(_) if after_where => return true,
+            _ if after_where => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn check(sql: &str, driver: Driver, read_only: bool) -> Result<(), Denial> {
+    if sql.contains(['\0', '\u{feff}']) {
+        return Err(Unsupported);
+    }
+    let upper = sql.to_ascii_uppercase();
+    let tokens = tokenize(&upper, driver)?;
+    let statement = unwrapped(&tokens);
+    let [Word(command), body @ ..] = statement else {
+        return Err(Unsupported);
+    };
+    match *command {
+        "DROP" | "TRUNCATE" => return Err(Destructive),
+        "SELECT" | "WITH" => {}
+        "INSERT" | "UPDATE" | "DELETE" if read_only => return Err(ReadOnly),
+        "INSERT" | "UPDATE" | "DELETE" => {}
+        _ => return Err(Unsupported),
+    }
+    check_body(command, body)?;
+    match *command {
+        "WITH" => check_with(body),
+        "UPDATE" | "DELETE" if !has_filter(body) => Err(MissingWhere),
+        // Keep the write allowlist limited to direct statements.
+        "INSERT" | "UPDATE" | "DELETE" if statement.len() != tokens.len() => Err(Unsupported),
         _ => Ok(()),
     }
 }

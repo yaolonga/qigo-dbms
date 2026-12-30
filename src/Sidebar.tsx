@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowDownAZ,
+  ArrowUpZA,
   ChevronsDownUp,
   ChevronRight,
   Database,
@@ -16,6 +18,14 @@ import {
   X,
 } from 'lucide-react'
 import { request } from './api'
+import {
+  connectionKinds,
+  indexConnections,
+  kindLabels,
+  searchConnections,
+  type KindFilter,
+  type NameSort,
+} from './connectionSearch'
 import {
   dbKey,
   drivers,
@@ -80,15 +90,38 @@ type Props = {
   opening?: Target
 }
 export function Sidebar({ profiles, catalog, focus, select, edit, collapse, opening }: Props) {
-  const [filter, search] = useState('')
+  const [filter, setFilter] = useState('')
+  const [kind, setKind] = useState<KindFilter>('all')
+  const [sort, setSort] = useState<NameSort>('asc')
   const [open, setOpen] = useState<Set<string>>(new Set())
+  const [closedMatches, setClosedMatches] = useState<Set<string>>(new Set())
   const { dbs, tables, errors, busy, load } = catalog
-  const needle = filter.trim().toLowerCase()
-  const matches = (s: string) => s.toLowerCase().includes(needle)
-  function toggle(key: string) {
-    const next = new Set(open)
-    if (!next.delete(key)) next.add(key)
-    setOpen(next)
+  const keyword = useDeferredValue(filter)
+  const index = useMemo(() => indexConnections(profiles, sort), [profiles, sort])
+  const { rows, counts } = useMemo(
+    () => searchConnections(index, { keyword, kind }, { dbs, tables, errors }),
+    [index, keyword, kind, dbs, tables, errors],
+  )
+
+  function search(value: string) {
+    setFilter(value)
+    if (closedMatches.size) setClosedMatches(new Set())
+  }
+  function clearFilters() {
+    search('')
+    setKind('all')
+  }
+  // 只临时展开命中的路径。收起搜索结果不会改变清除搜索后的树。
+  function expandedFor(key: string, revealed: boolean, defaultOpen = false) {
+    return revealed ? !closedMatches.has(key) : open.has(key) !== defaultOpen
+  }
+  function toggle(key: string, revealed: boolean) {
+    const update = revealed ? setClosedMatches : setOpen
+    update((previous) => {
+      const next = new Set(previous)
+      if (!next.delete(key)) next.add(key)
+      return next
+    })
   }
   function refresh() {
     for (const p of profiles) {
@@ -103,6 +136,7 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
   useEffect(() => {
     if (!opening) return
     const { id, database } = opening
+    clearFilters()
     setOpen((prev) => new Set([...prev, id, ...(database ? [dbKey(opening)] : [])]))
     load({ id, database: '' })
     if (database) load(opening, true)
@@ -116,13 +150,12 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
     ) : errors[key] ? (
       <div className="tree-hint error">{errors[key]}</div>
     ) : null
-  function databaseNode(p: Profile, database: string, matchParent: boolean) {
+  function databaseNode(p: Profile, database: string, relations?: Relation[]) {
     const t = { id: p.id, database }
     const key = dbKey(t)
-    const all = errors[key] ? [] : (tables[key] ?? [])
-    const filtered = matchParent || matches(database) ? all : all.filter((r) => matches(titleOf(r)))
-    if (!matchParent && !matches(database) && !filtered.length) return null
-    const expanded = open.has(key) || !!(needle && filtered.length)
+    const filtered = errors[key] ? [] : (relations ?? tables[key] ?? [])
+    const revealed = !!relations
+    const expanded = expandedFor(key, revealed)
     return (
       <div key={database}>
         <button
@@ -133,7 +166,7 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
           aria-expanded={expanded}
           onClick={() => {
             select(t)
-            toggle(key)
+            toggle(key, revealed)
             if (!expanded || errors[key]) load(t, true)
           }}
         >
@@ -151,11 +184,15 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
               const rows = filtered.filter((r) => r.view === view)
               if (!rows.length) return null
               const folder = key + (view ? 'views' : 'tables')
-              const opened = !!needle || (view ? open.has(folder) : !open.has(folder))
+              const opened = expandedFor(folder, revealed, !view)
               const Icon = opened ? FolderOpen : Folder
               return (
                 <div key={folder}>
-                  <button className="tree-row folder" aria-expanded={opened} onClick={() => toggle(folder)}>
+                  <button
+                    className="tree-row folder"
+                    aria-expanded={opened}
+                    onClick={() => toggle(folder, revealed)}
+                  >
                     <ChevronRight className="arrow" />
                     <Icon className="folder-icon" />
                     {view ? '视图' : '表'}
@@ -187,46 +224,46 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
       </div>
     )
   }
-  const nodes = profiles
-    .map((p) => {
-      const byName = matches(p.name) || matches(drivers[p.driver])
-      const children = (errors[p.id] ? [] : (dbs[p.id] ?? []))
-        .map((db) => databaseNode(p, db, byName))
-        .filter(Boolean)
-      if (!byName && !children.length) return null
-      const expanded = open.has(p.id) || !!(needle && children.length)
-      return (
-        <div className="connection" key={p.id}>
-          <div className="connection-head">
-            <button
-              className="tree-row root"
-              title={drivers[p.driver] + ' · ' + (p.driver === 'sqlite' ? p.database : p.host + ':' + p.port)}
-              aria-expanded={expanded}
-              onClick={() => {
-                toggle(p.id)
-                select({ id: p.id, database: initialDb(p) })
-                if (!expanded || errors[p.id]) load({ id: p.id, database: '' })
-              }}
-            >
-              <ChevronRight className="arrow" />
-              <DriverIcon driver={p.driver} size={21} />
-              <span>{p.name}</span>
-              <i className={'dot ' + (errors[p.id] ? 'bad' : dbs[p.id] ? 'ok' : '')} />
-            </button>
-            <button className="icon" aria-label={'管理 ' + p.name} onClick={() => edit(p)}>
-              <Ellipsis />
-            </button>
-          </div>
-          {expanded && (
-            <>
-              {hint(p.id)}
-              {children}
-            </>
-          )}
+  function connectionNode({ profile: p, databases }: (typeof rows)[number]) {
+    const expanded = expandedFor(p.id, !!databases)
+    return (
+      <div className="connection" key={p.id}>
+        <div className="connection-head">
+          <button
+            className="tree-row root"
+            title={drivers[p.driver] + ' · ' + (p.driver === 'sqlite' ? p.database : p.host + ':' + p.port)}
+            aria-expanded={expanded}
+            onClick={() => {
+              toggle(p.id, !!databases)
+              select({ id: p.id, database: initialDb(p) })
+              if (!expanded || errors[p.id]) load({ id: p.id, database: '' })
+            }}
+          >
+            <ChevronRight className="arrow" />
+            <DriverIcon driver={p.driver} size={21} />
+            <span>{p.name}</span>
+            <i className={'dot ' + (errors[p.id] ? 'bad' : dbs[p.id] ? 'ok' : '')} />
+          </button>
+          <button className="icon" aria-label={'管理 ' + p.name} onClick={() => edit(p)}>
+            <Ellipsis />
+          </button>
         </div>
-      )
-    })
-    .filter(Boolean)
+        {expanded && (
+          <>
+            {hint(p.id)}
+            {databases
+              ? databases.map(({ database, relations }) => databaseNode(p, database, relations))
+              : !errors[p.id] && dbs[p.id]?.map((database) => databaseNode(p, database))}
+          </>
+        )}
+      </div>
+    )
+  }
+  // 输入框先回显，延迟的关键词更新前复用上一次的树。
+  const nodes = useMemo(
+    () => rows.map(connectionNode),
+    [rows, open, closedMatches, catalog, focus, select, edit],
+  )
   return (
     <aside>
       <div className="nav-head">
@@ -251,20 +288,53 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
       </div>
       <div className="search">
         <Search />
-        <input value={filter} onChange={(e) => search(e.target.value)} placeholder="搜索连接、数据库或表" />
+        <input
+          aria-label="搜索连接、主机、种类、数据库或表"
+          title="用空格分隔多个关键词，同时匹配连接名称、主机、种类或已加载的库表"
+          value={filter}
+          onChange={(e) => search(e.target.value)}
+          placeholder="搜索连接、主机或库表"
+        />
         {filter && (
-          <button className="icon" onClick={() => search('')}>
+          <button className="icon" aria-label="清除搜索" onClick={() => search('')}>
             <X />
           </button>
         )}
       </div>
-      <div className="tree">
+      <div className="search">
+        <select
+          className="grow note"
+          aria-label="数据库种类"
+          title={`${kind === 'all' ? '全部种类' : kindLabels[kind]} · ${counts[kind]} 个匹配连接`}
+          style={{ color: 'var(--text)', textOverflow: 'ellipsis' }}
+          value={kind}
+          onChange={(e) => setKind(e.target.value as KindFilter)}
+        >
+          <option value="all">全部种类 ({counts.all})</option>
+          {connectionKinds.map((key) => (
+            <option key={key} value={key}>
+              {kindLabels[key]} ({counts[key]})
+            </option>
+          ))}
+        </select>
+        <button
+          className="icon"
+          title={sort === 'asc' ? '名称升序，点击按名称降序' : '名称降序，点击按名称升序'}
+          onClick={() => setSort(sort === 'asc' ? 'desc' : 'asc')}
+        >
+          {sort === 'asc' ? <ArrowDownAZ /> : <ArrowUpZA />}
+        </button>
+      </div>
+      <div className="tree" aria-busy={keyword !== filter}>
         {nodes.length ? (
           nodes
         ) : (
           <div className="empty">
-            {filter ? (
-              '未找到匹配项'
+            {filter || kind !== 'all' ? (
+              <div>
+                <p role="status">未找到匹配项</p>
+                <button onClick={clearFilters}>清除筛选</button>
+              </div>
             ) : (
               <button onClick={() => edit()}>
                 <Plus />
