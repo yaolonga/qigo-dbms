@@ -1,0 +1,15 @@
+[package]
+name = "qigo-dbms"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+db-core = { path = "../crates/db-core" }
+db-drivers = { path = "../crates/db-drivers" }
+tauri = { version = "2", features = [] }
+
+[profile.dev]
+debug = 0

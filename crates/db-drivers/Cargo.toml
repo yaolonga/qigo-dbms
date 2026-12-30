@@ -1,0 +1,19 @@
+[package]
+name = "db-drivers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+db-core = { path = "../db-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+fallible-iterator = "0.3"
+mysql = { version = "26", default-features = false, features = ["minimal-rust", "native-tls"] }
+tokio-postgres = "0.7"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"

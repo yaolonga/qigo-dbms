@@ -1,0 +1,149 @@
+//! Framework-independent connection registry, wire models and SQL generation.
+mod registry;
+mod sql;
+
+pub use registry::*;
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, String>;
+pub const MAX_ROWS: usize = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Driver {
+    Mysql,
+    Postgres,
+    Sqlite,
+}
+
+/// Only non-secret fields belong in the serialized profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub driver: Driver,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// SQLite file path, otherwise the initial database (optional).
+    pub database: String,
+    pub tls: bool,
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err("连接名称和 ID 不能为空".into());
+        }
+        if self.driver == Driver::Sqlite {
+            if self.database.trim().is_empty() || self.database == ":memory:" {
+                return Err("请提供 SQLite 文件路径".into());
+            }
+        } else if self.host.contains(['@', '/']) {
+            return Err("主机仅填写地址，账号和密码请单独填写".into());
+        } else if self.host.trim().is_empty() || self.port == 0 || self.user.trim().is_empty() {
+            return Err("主机、端口和用户名不能为空".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    pub view: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Column {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    /// One-based position in the primary key, or zero.
+    pub pk: usize,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Index {
+    pub name: String,
+    pub unique: bool,
+    pub definition: String,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Structure {
+    pub columns: Vec<Column>,
+    pub indexes: Vec<Index>,
+}
+
+pub type Cell = Option<String>;
+
+/// Positional rows preserve duplicate column labels and 64-bit integer precision.
+#[derive(Debug, Default, Serialize)]
+pub struct Grid {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+    pub total: Option<u64>,
+    pub affected: Option<u64>,
+    pub truncated: bool,
+    pub structure: Option<Structure>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Edit {
+    pub column: String,
+    pub value: Cell,
+    pub keys: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Request {
+    Databases,
+    Tables,
+    Describe { table: Table },
+    Browse { table: Table, page: u32, size: u32 },
+    Update { table: Table, edit: Edit },
+    Query { sql: String },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Response {
+    Databases(Vec<String>),
+    Tables(Vec<Table>),
+    Structure(Structure),
+    Grid(Grid),
+    Updated,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ipc_edit_and_grid_keep_null_and_exact_keys() {
+        let request = json!({
+            "kind": "update",
+            "table": {"schema": "public", "name": "t", "view": false},
+            "edit": {"column": "label", "value": null, "keys": {"id": "9223372036854775807"}}
+        });
+        let Request::Update { edit, .. } = serde_json::from_value(request).unwrap() else {
+            panic!("expected update");
+        };
+        assert_eq!(edit.keys["id"], "9223372036854775807");
+        assert_eq!(edit.value, None);
+        let response = Response::Grid(Grid {
+            columns: vec!["id".into(), "label".into()],
+            rows: vec![vec![Some(edit.keys["id"].clone()), None]],
+            ..Grid::default()
+        });
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["rows"][0], json!(["9223372036854775807", null]));
+        assert!(serde_json::to_value(Response::Updated).unwrap().is_null());
+    }
+}

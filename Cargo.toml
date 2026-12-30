@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/db-core", "crates/db-drivers"]
+exclude = ["src-tauri"]
+resolver = "2"
+
+[profile.dev]
+debug = 0

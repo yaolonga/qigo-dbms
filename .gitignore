@@ -1,0 +1,10 @@
+/.local/
+.playwright-cli/
+output/
+node_modules/
+dist/
+target/
+src-tauri/gen/
+*.sqlite*
+*.db
+.env*
