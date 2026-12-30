@@ -46,20 +46,28 @@ npm run tauri -- build
 | 浏览 | 按需加载数据库和表，搜索已加载的树节点，手动刷新。PostgreSQL 表名包含模式。连接状态来自最近的目录加载结果。 |
 | 表数据 | 默认每页 50 行，支持 10、20、50、100、200 行。按完整主键排序，执行 COUNT、LIMIT 和 OFFSET。无主键时只读，跨页顺序由数据库决定。 |
 | 编辑 | 双击普通单元格，支持空字符串和可空列的 NULL。驱动重新读取元数据，校验列和所有主键，引用标识符并绑定参数。事务内检查恰好命中一行，异常时回滚。视图、主键、生成列和不支持的二进制类型只读。并发修改没有版本冲突检测。 |
-| SQL | 多标签、语法高亮、格式化、拖动分隔条、Ctrl / ⌘ + Enter 执行选区或全文。显示结果、错误、耗时和影响行数。每次请求使用独立连接，不保留跨请求的事务、临时表或 SET 状态。一次建议执行一条语句，原生 SQLite 要求单条，其他驱动多结果仅展示最后一组。 |
-| 结果 | 查询最多保留 1,000 行，超过会提示。此限制不会限制服务器的实际执行开销。列头排序、筛选和 CSV 导出作用于已加载的查询结果或当前表页。结果集只读。 |
+| SQL | 多标签、语法高亮、格式化、拖动分隔条、Ctrl / ⌘ + Enter 执行选区或全文。显示结果、错误、耗时和影响行数。请求从 `db-drivers` 连接池借出并归还会话，事务型编辑独立提交或回滚。连接池不会主动清理跨请求的临时表或 `SET` 状态，应用不要依赖会话状态。一次建议执行一条语句，原生 SQLite 要求单条，其他驱动多结果仅展示最后一组。 |
+| 结果 | 查询最多保留 1,000 行，超过会提示。此限制不会限制服务器的实际执行开销。列头排序、筛选和 CSV 导出作用于已加载的查询结果或当前表页。查询结果筛选或排序后超过 200 行时只挂载当前页的虚拟窗口，表数据仍只包含服务端返回的当前页。结果集只读。 |
 | 表结构 | 查看字段名、类型、可空性、主键次序、索引名、唯一性、字段或定义。 |
+| 查询历史 | 当前窗口保留最近 50 条，可按 SQL 或当前连接名做大小写不敏感的字面搜索，再筛选成功或失败，并按最近执行、时刻或耗时稳定排序。点击记录会在原连接和数据库下新建查询标签，关闭弹窗后筛选和排序重置。 |
+
+### 性能与交互功能状态
+
+- **连接池（已接入驱动入口）**：`db_drivers::run` 按驱动、地址、端口、用户名、目标库、TLS 和进程内密码区分池键。每键最多 4 个、全局最多 16 个会话，空闲 5 分钟在下次借出时回收。常见传输错误会丢弃会话并只重连一次，普通 SQL 错误不会误剔除健康会话。SQLite 按文件路径复用，`:memory:` 仍被配置校验拒绝。连接池未接入真实主机验收。
+- **查询历史筛选与排序（已接入前端 UI）**：`查询历史` 弹窗提供 SQL 或连接名字面搜索、成功/失败筛选和稳定排序，计数取完整的 50 条窗口，未知或异常耗时排在末尾。数据只存在当前窗口，不写入持久化存储。
+- **虚拟滚动网格（已接入前端 UI）**：`DataGrid` 在查询结果超过 200 行时按当前页计算可见区间和上下占位，保留筛选、排序、复制、导航、编辑草稿和 CSV 导出的完整数据语义。表数据正常情况下最多加载 200 行服务端页，因此不会因数据库总行数直接启用虚拟滚动。
+- **元数据缓存（仅 `db-core` crate 层）**：`db_core::MetaCache` 提供按连接 ID、数据库、表和视图标志区分的有界 LRU、TTL、快照和连接失效接口。它不保存连接配置、密码、会话、行数据或查询结果，当前尚未接入 `db-drivers`、Registry、IPC 或前端，应用运行时元数据请求仍按原流程执行。
 
 ## 代码分层
 
 根 Cargo 工作区含 `db-core`、`db-drivers`、`db-io` 和 `db-mcp`，共用根目录的 `Cargo.lock` 和开发构建配置。`src-tauri` 保持独立。
 
-- `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新和方言分页 SQL。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
-- `crates/db-drivers` 对外提供同步入口 `db_drivers::run`。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
+- `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新、方言分页 SQL 和尚未接入调用链的 `MetaCache`。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
+- `crates/db-drivers` 对外提供同步入口 `db_drivers::run` 和进程内会话池。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
 - `crates/db-io` 提供流式导入导出和结构元数据转换，仅依赖标准库。
 - `crates/db-mcp` 提供 MCP 服务库和 stdio 程序，复用 `db-core` 的连接快照、请求与结果类型。
 - `src-tauri` 独立 Cargo 工程，管理应用配置目录、会话和四个 IPC 命令。数据库请求在阻塞线程运行，读取配置后释放注册表锁。根工作区无需桌面依赖，可直接嵌入 qigo 或单独测试。
-- `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。连接树在 `Sidebar.tsx`，查询和表标签在 `Workspace.tsx`，结果及编辑在 `Grid.tsx`。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
+- `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。连接树在 `Sidebar.tsx`，查询和表标签在 `Workspace.tsx`，查询历史筛选在 `historyFilter.ts` 与 `ui.tsx`，结果及虚拟滚动网格在 `Grid.tsx` 与 `virtualGrid.ts`。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
 
 ## 数据库方言策略
 
@@ -101,14 +109,15 @@ npm run tauri -- build
 
 `db_io::Registry` 按格式选择 `Importer` 或 `Exporter`。导出可以借用 `Grid` 的列和行，导入按行回调。CSV、JSON 支持双向处理，保留重名列、空字符串和 NULL。SQL INSERT 和 XML 仅支持导出，xlsx 两个方向都返回 `Unsupported`。表结构可以导出为列和索引的元数据记录，尚不生成建表 DDL。详见 [格式约定和示例](docs/parallel/db-io.md)。
 
-目前通用导入导出 UI 和 IPC 尚未接入。现有界面的 CSV 导出仍只处理已加载的数据。真实驱动接入 MCP `Executor`、国产库连接和系统钥匙串待完成。连接池、虚拟滚动分别在独立工作树研发。
+目前通用导入导出 UI 和 IPC 尚未接入。现有界面的 CSV 导出仍只处理已加载的数据，xlsx 两个方向仍不支持。`db-drivers` 的连接池、查询历史筛选和虚拟滚动已经合入当前工作区，元数据缓存仍只在 `db-core` crate 层。MCP `Executor` 尚未接入真实驱动，国产库连接和系统钥匙串待完成。
 
 ## 根工作区整合验证 · 2026-12-30
 
 以下命令适用于本机已有项目缓存的环境，在仓库根目录执行。
 
 ```bash
-export CARGO_HOME="$PWD/.local/cargo" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
+export CARGO_HOME="$PWD/.local/cargo" CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 CARGO_NET_OFFLINE=true TMPDIR="$PWD/target/tmp"
+mkdir -p "$TMPDIR"
 cargo test --workspace --offline --locked
 cargo build --workspace --offline --locked
 cargo test -p db-mcp --test stdio --offline --locked
@@ -117,13 +126,15 @@ cargo test -p db-mcp --lib --offline --locked policy_is_per_connection_and_runs_
 
 | 检查 | 本轮实测 |
 | --- | --- |
-| 根锁与构建 | `cargo update --workspace --offline` 仅新增两个本地包，原 202 条包记录未变。四个成员离线锁定构建通过。MCP 库、二进制编译和 MCP、IO 的无依赖文档构建通过 `-D warnings` 检查。 |
-| 整包测试 | **79 项通过，0 失败，2 忽略**。db-core 17、db-drivers 3、db-io 31、db-mcp 28。忽略项为 MySQL、PostgreSQL 外部服务测试。 |
+| 根锁与构建 | `cargo test --workspace --offline --locked` 使用项目缓存和单并发通过，四个成员均完成编译和测试。此前的工作区构建、MCP 二进制编译及 MCP、IO 无依赖文档构建也通过 `-D warnings` 检查。 |
+| 整包测试 | **95 项通过，0 失败，2 忽略**。db-core 29（7 单元、10 方言、10 缓存集成、2 文档）、db-drivers 7（5 单元、2 SQLite 集成）、db-io 31、db-mcp 28。忽略项为 MySQL、PostgreSQL 外部服务测试。 |
+| Node 功能脚本 | `test-history-filter.mjs` **15 项通过**，`test-virtual-grid.mjs` **9 项通过**，合计 24 项，0 失败、0 跳过。仅使用假数据，Node 22.14.0 的类型剥离功能输出实验性提示。 |
+| `npm run build` | TypeScript 检查通过，Vite 7.3.8 转换 **1,792 个模块**，本轮构建耗时 **6.78 秒**。 |
 | 独立 MCP 进程 | 协议 `2025-11-25`，8 帧输入、7 条响应、5 条审计。核对四工具、空列表和 4 次未授权拒绝。另验初始化顺序、版本回退、1 MiB 边界、超长帧、无效 UTF-8、NUL、通知和末行无换行恢复。 |
 | 临时假执行器进程 | 协议 `2025-06-18`，17 帧输入、16 条响应、17 条审计。四工具均有成功调用。9 次 SQL 策略拒绝、1 次未授权拒绝均未进入执行器，随后安全查询成功。 |
 | IO 互操作 | 临时程序直接链接工作区的 db-core 和 db-io。2 行合成 Grid 经 CSV、JSON 分别往返，保留重名列、NULL、空串、中文、CRLF 和 64 位整数文本。Structure 的列和索引转成 2 条 8 列 JSON 记录后回读通过。 |
 
-以上进程抽查和互操作检查不另计入 79 项。仅使用假数据及测试自动创建的临时 SQLite 库，未连接真实主机或已有数据库。未验收国产库、原生桌面、TLS 或安装包，未运行全量浏览器回归。
+以上进程抽查和互操作检查不另计入 95 项。仅使用假数据及测试自动创建的临时 SQLite 库，未连接真实主机或已有数据库。未验收国产库、MCP 真实驱动、原生桌面、TLS 或安装包，未运行全量浏览器回归。
 
 ## 方言层验证 · 2026-12-30（历史结果）
 

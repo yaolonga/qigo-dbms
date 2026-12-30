@@ -1,10 +1,12 @@
 //! Framework-independent connection registry, wire models and SQL generation.
+mod ddl;
 mod dialect;
 mod meta_cache;
 mod metadata;
 mod registry;
 mod sql;
 
+pub use ddl::{DdlColumn, DdlDefault, DdlType};
 pub use dialect::{DatabaseKind, Dialect, Protocol};
 pub use meta_cache::{MetaCache, MetaCacheStats};
 pub use metadata::MetadataSql;

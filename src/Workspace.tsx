@@ -152,7 +152,10 @@ export function QueryPanel({ tab, profiles, catalog, patch, log, cursor, autoRun
       }),
     })
     view.current = editor
-    return () => editor.destroy()
+    return () => {
+      view.current = null
+      editor.destroy()
+    }
   }, [driver])
   // A profile may be edited while a query is still running.
   useLayoutEffect(() => {
@@ -182,17 +185,20 @@ export function QueryPanel({ tab, profiles, catalog, patch, log, cursor, autoRun
     editor.focus()
   }
   async function formatSql() {
+    const editor = view.current!
+    const { doc, selection } = editor.state
     try {
-      const { format } = await import('sql-formatter')
-      replace(
-        format(view.current!.state.doc.toString(), {
-          language: driver === 'postgres' ? 'postgresql' : driver,
-          keywordCase: 'upper',
-          tabWidth: 2,
-        }),
-      )
-    } catch (e) {
-      setError('格式化失败：' + String(e))
+      const { sqlFormatEdit } = await import('./sqlFormat')
+      // Don't apply a late import to a different document or selection.
+      if (view.current !== editor || editor.state.doc !== doc || !editor.state.selection.eq(selection)) return
+      const edit = sqlFormatEdit(editor.state, driver)
+      if (edit) editor.dispatch(edit)
+      editor.focus()
+    } catch {
+      if (view.current === editor) {
+        setError('格式化失败，请重试')
+        editor.focus()
+      }
     }
   }
   function target(t: Target) {
@@ -212,7 +218,7 @@ export function QueryPanel({ tab, profiles, catalog, patch, log, cursor, autoRun
           运行
         </button>
         <span className="divider" />
-        <button onClick={formatSql} disabled={!tab.sql.trim()}>
+        <button onClick={formatSql} title="格式化选中内容或全部 SQL" disabled={!tab.sql.trim()}>
           <WandSparkles />
           格式化
         </button>

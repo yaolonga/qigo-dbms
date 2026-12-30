@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  ChartColumn,
   ChevronsUpDown,
   ChevronLeft,
   ChevronRight,
@@ -32,6 +33,7 @@ import {
   X,
 } from 'lucide-react'
 import { demo, request } from './api'
+import { cellText, columnStats, rowToJson, rowToTsv } from './gridStats'
 import {
   type Cell,
   type Column,
@@ -200,6 +202,68 @@ function Spacer({ height, columns }: { height: number; columns: number }) {
   )
 }
 
+function ColumnSummary({
+  rows,
+  column,
+  name,
+  scope,
+}: {
+  rows: Cell[][]
+  column: number
+  name: string
+  scope: string
+}) {
+  const [open, setOpen] = useState(false)
+  // Vertical navigation and changes to the virtual window keep the same data and column.
+  const stats = useMemo(() => columnStats(rows, column), [rows, column])
+  const { average } = stats
+  const metrics = [
+    [scope, stats.rowCount + ' 行'],
+    ['NULL', stats.nullCount],
+    ['数值', stats.numericCount],
+    ['最小', stats.min ?? '—'],
+    ['最大', stats.max ?? '—'],
+    [
+      '平均',
+      average !== null && !Number.isInteger(average) ? Number(average.toPrecision(15)) : (average ?? '—'),
+    ],
+    ['最长', stats.maxLength + ' 字符'],
+  ] as const
+  const label = '第 ' + (column + 1) + ' 列' + (name ? ' · ' + name : '')
+  const summary = metrics.map(([key, value]) => key + ' ' + value).join('　')
+  return (
+    <>
+      <button
+        className="note"
+        style={{ flexShrink: 1, paddingInline: 4 }}
+        title={label + '\n' + summary}
+        aria-label="查看列统计"
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <ChartColumn className="numeric" />
+        <span className="col-name" style={{ maxWidth: 'none' }}>
+          列统计 · {name || label}　{summary}
+        </span>
+      </button>
+      {open && (
+        <Modal title="列统计" close={() => setOpen(false)}>
+          <div className="guide" style={{ overflowWrap: 'anywhere', userSelect: 'text' }}>
+            <h3>{label}</h3>
+            {metrics.map(([key, value]) => (
+              <div className="pair" key={key}>
+                <span className="grow">{key}</span>
+                <strong>{value}</strong>
+              </div>
+            ))}
+            <small>数值按双精度浮点数近似统计。长度按原始文本的 Unicode 码点计算。</small>
+          </div>
+        </Modal>
+      )}
+    </>
+  )
+}
+
 type Props = {
   grid: Grid
   ms: number
@@ -268,6 +332,7 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
   const virtual = raw.length > 200 && !messages && rows.length > 0 && grid.columns.length > 0
   const { start, end, top, bottom } = useRowWindow(scroll, rows, virtual)
   const visible = virtual ? rows.slice(start, end) : rows
+  const focusedRow = focus && rows[focus[0]]
 
   function begin(row: Cell[], index: number) {
     if (!table) {
@@ -291,11 +356,17 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
     }
     setEdit({ col, edit: { keys: Object.fromEntries(values), column: name, value: row[index] } })
   }
-  async function copy() {
-    if (!focus) return
+  async function copy(format: 'cell' | 'TSV' | 'JSON' = 'cell') {
+    if (!focus || !focusedRow) return
     try {
-      await navigator.clipboard.writeText(rows[focus[0]][focus[1]] ?? 'NULL')
-      notify('已复制单元格')
+      const text =
+        format === 'cell'
+          ? cellText(focusedRow[focus[1]])
+          : format === 'TSV'
+            ? rowToTsv(focusedRow)
+            : rowToJson(grid.columns, focusedRow)
+      await navigator.clipboard.writeText(text)
+      notify(format === 'cell' ? '已复制单元格' : '已复制整行（' + format + '）')
     } catch {
       notify('剪贴板不可用，可直接选择文字复制')
     }
@@ -332,6 +403,7 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
 
   const hasColumns = grid.columns.length > 0
   const description = hasColumns ? '返回 ' + grid.rows.length + ' 行' : '影响 ' + (grid.affected ?? 0) + ' 行'
+  const count = !table && grid.truncated ? '仅显示前 1,000 行' : '共 ' + total + ' 行'
   return (
     <div className="results">
       <div className="result-tools">
@@ -341,7 +413,9 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
               <RefreshCw />
               刷新
             </button>
-            <span className="note">{editable ? '双击单元格编辑' : '只读 · 视图或无可用主键'}</span>
+            <span className="note" style={{ whiteSpace: 'nowrap' }}>
+              {editable ? '双击单元格编辑' : '只读 · 视图或无可用主键'}
+            </span>
           </>
         ) : (
           <>
@@ -354,6 +428,14 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
               消息
             </button>
           </>
+        )}
+        {focus && focusedRow && !messages && (
+          <ColumnSummary
+            rows={raw}
+            column={focus[1]}
+            name={grid.columns[focus[1]]}
+            scope={(table ? '当前页' : '已加载') + (term ? ' · 筛选后' : '')}
+          />
         )}
         <span className="grow" />
         {hasColumns && !messages && (
@@ -479,7 +561,7 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
                       {row.map((v, j) => (
                         <td
                           key={j}
-                          title={v ?? 'NULL'}
+                          title={cellText(v)}
                           className={types[j] + (focus?.[0] === i && focus[1] === j ? ' focused' : '')}
                           onClick={() => setFocus([i, j])}
                           onDoubleClick={() => begin(row, j)}
@@ -497,16 +579,31 @@ export function DataGrid({ grid, table, reload, page, size, paginate, ms, maximi
           </div>
           <div className="pager">
             <CircleCheck className="ok" />
-            <span>
-              {table ? '共 ' + total + ' 行' : grid.truncated ? '仅显示前 1,000 行' : '共 ' + total + ' 行'}
+            <span className="col-name" title={count}>
+              {count}
             </span>
-            <span className="divider" />
-            <Clock3 />
-            {ms} ms
-            {focus && (
-              <button title="复制单元格" className="icon" onClick={copy}>
-                <Copy />
-              </button>
+            <span className="pair" style={{ gap: 4, overflow: 'hidden' }} title={ms + ' ms'}>
+              <span className="divider" />
+              <Clock3 />
+              <span className="col-name">{ms} ms</span>
+            </span>
+            {focusedRow && (
+              <div className="pair" style={{ gap: 2, flexShrink: 0 }}>
+                <button title="复制单元格" className="icon" onClick={() => copy()}>
+                  <Copy />
+                </button>
+                {(['TSV', 'JSON'] as const).map((format) => (
+                  <button
+                    key={format}
+                    title={'复制整行 ' + format}
+                    aria-label={'复制整行 ' + format}
+                    style={{ paddingInline: 5 }}
+                    onClick={() => copy(format)}
+                  >
+                    整行 {format}
+                  </button>
+                ))}
+              </div>
             )}
             <span className="grow" />
             <div className="size">

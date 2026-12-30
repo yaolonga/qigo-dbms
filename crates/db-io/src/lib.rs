@@ -139,7 +139,6 @@ impl Default for Registry {
         registry.register_exporter("sql", Sql::Standard);
         registry.register_exporter("xml", Xml);
         registry.register_exporter("xlsx", Xlsx);
-        registry.register_importer("xlsx", Xlsx);
         registry.register_importer("csv", Csv);
         registry.register_importer("json", Json);
         registry
