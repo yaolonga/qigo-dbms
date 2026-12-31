@@ -1,6 +1,6 @@
 use crate::{rpc::RpcError, sql, Access, Executor, Server};
 use db_core::{Driver, Request, Response, Table, MAX_ROWS};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{
     io::{self, Write},
@@ -8,14 +8,49 @@ use std::{
 };
 
 const MAX_NAME: usize = 128;
-const MAX_SQL: usize = 64 * 1024;
+const MAX_SQL_BYTES: usize = 64 * 1024;
 
 pub(crate) fn valid_name(text: &str) -> bool {
-    !text.trim().is_empty() && text.chars().count() <= MAX_NAME && !text.contains(char::is_control)
+    check_name(text, "connection_id").is_ok()
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+// Unicode 16.0 Default_Ignorable_Code_Point or General_Category=Format,
+// matching db-core's dialect checks. Use the same set for audit escaping.
+// Never strip these scalars from visible names or grant keys.
+fn ignorable_or_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+            | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+fn blank_char(ch: char) -> bool {
+    ch.is_whitespace() || ignorable_or_format(ch)
+}
+
+fn check_name(text: &str, field: &'static str) -> Result<(), ParamError> {
+    // Stop at the first excess Unicode scalar, even for a frame-sized input.
+    if text.chars().nth(MAX_NAME).is_some() {
+        return Err(ParamError::TooLong(field));
+    }
+    // Unicode line and paragraph separators are not covered by is_control().
+    if text.chars().all(blank_char)
+        || text.contains(|ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(ParamError::InvalidValue(field));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
 enum Tool {
     ListConnections,
     ListTables,
@@ -24,38 +59,68 @@ enum Tool {
 }
 
 impl Tool {
+    const ALL: [Self; 4] = [
+        Self::ListConnections, Self::ListTables, Self::DescribeTable, Self::RunQuery,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ListConnections => "list_connections",
+            Self::ListTables => "list_tables",
+            Self::DescribeTable => "describe_table",
+            Self::RunQuery => "run_query",
+        }
+    }
+
     fn definition(self) -> Value {
-        let name = json!({"type":"string", "minLength":1, "maxLength":MAX_NAME});
+        let name_rules = format!(
+            "最多 {MAX_NAME} 个 Unicode 标量值，不能含控制字符、行分隔符或段落分隔符，不能仅含空白、Unicode 16.0 默认可忽略字符和格式字符"
+        );
+        let name = |label: &str| json!({
+            "type":"string", "minLength":1, "maxLength":MAX_NAME,
+            "description":format!("{label}，{name_rules}")
+        });
         let mut properties = json!({});
         let mut required = Vec::new();
         if !matches!(self, Self::ListConnections) {
-            properties["connection_id"] = name.clone();
+            properties["connection_id"] = name("list_connections 返回的已授权连接 ID");
             required.push("connection_id");
         }
-        let description = match self {
-            Self::ListConnections => "列出当前已授权连接和权限",
-            Self::ListTables => "列出连接默认数据库中的表和视图",
+        let usage = match self {
+            Self::ListConnections => "列出当前已授权连接和权限，无需参数，可省略 arguments 或传空对象",
+            Self::ListTables => "列出已授权连接默认数据库中的表和视图",
             Self::DescribeTable => {
-                properties["table"] = name;
+                properties["table"] = name("表或视图名");
                 properties["schema"] = json!({
                     "type":"string", "maxLength":MAX_NAME,
-                    "description":"PostgreSQL 必填，MySQL 和 SQLite 留空"
+                    "description":format!("PostgreSQL 必填，{name_rules}。MySQL 和 SQLite 省略或传空字符串")
                 });
-                properties["view"] = json!({"type":"boolean", "default":false});
+                properties["view"] = json!({
+                    "type":"boolean", "default":false, "description":"查看视图时传 true，默认按表处理"
+                });
                 required.push("table");
                 "读取表或视图的字段和索引"
             }
             Self::RunQuery => {
+                // JSON Schema maxLength counts characters. Enforce the byte cap separately.
                 properties["sql"] = json!({
-                    "type":"string", "minLength":1, "maxLength":MAX_SQL,
-                    "description":"一条 SQL，最长 65536 个 UTF-8 字节"
+                    "type":"string", "minLength":1, "maxLength":MAX_SQL_BYTES,
+                    "description":format!("单条非空白 SQL，不含 NUL，最多 {MAX_SQL_BYTES} 个 UTF-8 字节")
                 });
                 required.push("sql");
                 "按连接权限执行单条查询或受限写入"
             }
         };
+        let mut description = usage.to_owned();
+        if !required.is_empty() {
+            description.push_str("，必填 ");
+            description.push_str(&required.join(" 和 "));
+        }
+        if matches!(self, Self::DescribeTable) {
+            description.push_str("，PostgreSQL 还需 schema，view 可选");
+        }
         json!({
-            "name":self, "description":description,
+            "name":self.name(), "description":description,
             "inputSchema":{
                 "type":"object", "properties":properties,
                 "required":required, "additionalProperties":false
@@ -65,82 +130,103 @@ impl Tool {
 }
 
 pub(crate) fn list() -> Value {
-    use Tool::*;
-    let tools = [ListConnections, ListTables, DescribeTable, RunQuery].map(Tool::definition);
-    json!({"tools":tools})
+    json!({"tools":Tool::ALL.map(Tool::definition)})
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Call {
-    name: Tool,
-    #[serde(default)]
-    arguments: Map<String, Value>,
+// Only fixed categories and known field names enter the audit log. All of these
+// map to the same JSON-RPC Invalid params response, including unknown tools.
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "reason", content = "field", rename_all = "snake_case")]
+enum ParamError {
+    Missing(&'static str),
+    Unexpected,
+    WrongType(&'static str),
+    InvalidValue(&'static str),
+    TooLong(&'static str),
+    UnknownTool,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tables {
-    connection_id: String,
-}
+type Arguments = Map<String, Value>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Describe {
-    connection_id: String,
-    table: String,
-    #[serde(default)]
-    schema: String,
-    #[serde(default)]
-    view: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    connection_id: String,
-    sql: String,
-}
-
-impl Call {
-    fn request(self) -> Result<(String, Request), Failure> {
-        let args = Value::Object(self.arguments);
-        let (id, request): (String, Request) = match self.name {
-            Tool::ListConnections => return Err(Failure::InvalidParams),
-            Tool::ListTables => {
-                let p: Tables = serde_json::from_value(args).map_err(|_| Failure::InvalidParams)?;
-                (p.connection_id, Request::Tables)
-            }
-            Tool::DescribeTable => {
-                let p: Describe = serde_json::from_value(args).map_err(|_| Failure::InvalidParams)?;
-                if !valid_name(&p.table) || (!p.schema.is_empty() && !valid_name(&p.schema)) {
-                    return Err(Failure::InvalidParams);
-                }
-                let table = Table {
-                    name: p.table,
-                    schema: p.schema,
-                    view: p.view,
-                };
-                (p.connection_id, Request::Describe { table })
-            }
-            Tool::RunQuery => {
-                let p: Query = serde_json::from_value(args).map_err(|_| Failure::InvalidParams)?;
-                if p.sql.trim().is_empty() || p.sql.len() > MAX_SQL || p.sql.contains('\0') {
-                    return Err(Failure::InvalidParams);
-                }
-                (p.connection_id, Request::Query { sql: p.sql })
-            }
-        };
-        if !valid_name(&id) {
-            return Err(Failure::InvalidParams);
-        }
-        Ok((id, request))
+fn take_string(args: &mut Arguments, field: &'static str) -> Result<String, ParamError> {
+    match args.remove(field) {
+        None => Err(ParamError::Missing(field)),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(ParamError::WrongType(field)),
     }
+}
+
+fn take_name(args: &mut Arguments, field: &'static str) -> Result<String, ParamError> {
+    let name = take_string(args, field)?;
+    check_name(&name, field)?;
+    Ok(name)
+}
+
+fn parse_call(params: Value) -> Result<(Tool, Arguments), ParamError> {
+    let Value::Object(mut params) = params else {
+        return Err(ParamError::WrongType("params"));
+    };
+    let name = take_string(&mut params, "name")?;
+    let tool = Tool::ALL.into_iter()
+        .find(|tool| tool.name() == name)
+        .ok_or(ParamError::UnknownTool)?;
+    let args = match params.remove("arguments") {
+        None => Arguments::new(),
+        Some(Value::Object(args)) => args,
+        Some(_) => return Err(ParamError::WrongType("arguments")),
+    };
+    if !params.is_empty() {
+        return Err(ParamError::Unexpected);
+    }
+    Ok((tool, args))
+}
+
+// Only list_connections has no host request. Consume declared fields and
+// apply defaults to absent keys, never JSON null.
+fn parse_request(tool: Tool, mut args: Arguments) -> Result<Option<(String, Request)>, ParamError> {
+    let request = match tool {
+        Tool::ListConnections => None,
+        Tool::ListTables => Some((take_name(&mut args, "connection_id")?, Request::Tables)),
+        Tool::DescribeTable => {
+            let id = take_name(&mut args, "connection_id")?;
+            let name = take_name(&mut args, "table")?;
+            let schema = match args.remove("schema") {
+                None => String::new(),
+                Some(Value::String(value)) => value,
+                Some(_) => return Err(ParamError::WrongType("schema")),
+            };
+            if !schema.is_empty() {
+                check_name(&schema, "schema")?;
+            }
+            let view = match args.remove("view") {
+                None => false,
+                Some(Value::Bool(value)) => value,
+                Some(_) => return Err(ParamError::WrongType("view")),
+            };
+            let table = Table { name, schema, view };
+            Some((id, Request::Describe { table }))
+        }
+        Tool::RunQuery => {
+            let id = take_name(&mut args, "connection_id")?;
+            let sql = take_string(&mut args, "sql")?;
+            if sql.len() > MAX_SQL_BYTES {
+                return Err(ParamError::TooLong("sql"));
+            }
+            if sql.trim().is_empty() || sql.contains('\0') {
+                return Err(ParamError::InvalidValue("sql"));
+            }
+            Some((id, Request::Query { sql }))
+        }
+    };
+    if !args.is_empty() {
+        return Err(ParamError::Unexpected);
+    }
+    Ok(request)
 }
 
 #[derive(Clone, Copy)]
 enum Failure {
-    InvalidParams,
+    InvalidParams(ParamError),
     Unauthorized,
     Denied(sql::Denial),
     Execution,
@@ -151,7 +237,7 @@ impl Failure {
     fn code(self) -> &'static str {
         use sql::Denial::*;
         match self {
-            Self::InvalidParams => "invalid_params",
+            Self::InvalidParams(_) => "invalid_params",
             Self::Unauthorized => "unauthorized",
             Self::Denied(Unsupported) => "unsupported_sql",
             Self::Denied(MultipleStatements) => "multiple_statements",
@@ -164,12 +250,116 @@ impl Failure {
     }
 }
 
+// A format character can separate a key from the previous word and another
+// can occur inside that same key. A bare colon is common in ordinary IDs.
+fn password_option(left: &str, separator: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "password", "passwd", "pwd", "pgpassword", "sslpassword",
+        "mysql_pwd", "mysql_password", "mysql_root_password",
+        "password1", "password2", "password3", "oauth_client_secret",
+    ];
+    let left = left.trim_end_matches(blank_char);
+    let quote = left.chars().next_back().filter(|&ch| matches!(ch, '\'' | '"'));
+    if separator == ":" && quote.is_none() {
+        return false;
+    }
+    KEYS.iter().any(|key| {
+        let mut prefix = left.chars();
+        if quote.is_some() {
+            prefix.next_back();
+        }
+        for expected in key.chars().rev() {
+            let Some(ch) = prefix.rfind(|&ch| !ignorable_or_format(ch)) else {
+                return false;
+            };
+            if !ch.eq_ignore_ascii_case(&expected) {
+                return false;
+            }
+        }
+        if quote.is_some() && prefix.rfind(|&ch| !ignorable_or_format(ch)) != quote {
+            return false;
+        }
+        prefix.next_back().is_none_or(|ch| {
+            ignorable_or_format(ch) || (!ch.is_alphanumeric() && ch != '_')
+        })
+    })
+}
+
+fn looks_like_credentials(id: &str) -> bool {
+    id.rsplit_once('@').is_some_and(|(prefix, _)| prefix.contains(':'))
+        || id.match_indices(['=', ':']).any(|(at, separator)| {
+            password_option(&id[..at], separator)
+        })
+}
+
+fn percent_byte(bytes: &[u8]) -> Option<(u8, &[u8])> {
+    let [b'%', hi, lo, rest @ ..] = bytes else { return None };
+    let hi = char::from(*hi).to_digit(16)?;
+    let lo = char::from(*lo).to_digit(16)?;
+    Some(((hi * 16 + lo) as u8, rest))
+}
+
+// Hosts must supply non-secret IDs. Check both spellings before either audit
+// write. Decode one layer only, on a copy bounded by the validated ID length.
+fn audit_connection_id(id: String) -> Option<String> {
+    if looks_like_credentials(&id) {
+        return None;
+    }
+    if id.contains('%') {
+        let mut bytes = id.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        while let [first, tail @ ..] = bytes {
+            if let Some((byte, rest)) = percent_byte(bytes) {
+                decoded.push(byte);
+                bytes = rest;
+            } else {
+                // A malformed escape must not hide a later valid one.
+                decoded.push(*first);
+                bytes = tail;
+            }
+        }
+        if looks_like_credentials(&String::from_utf8_lossy(&decoded)) {
+            return None;
+        }
+    }
+    Some(id)
+}
+
 // No arbitrary client-supplied fields, SQL, raw driver errors or result data.
 #[derive(Default, Serialize)]
 struct Audit {
-    tool: Option<Tool>,
+    tool: Option<&'static str>,
     connection_id: Option<String>,
     access: Option<Access>,
+    #[serde(flatten)]
+    invalid: Option<ParamError>,
+}
+
+// Keep non-ASCII spaces distinct from ASCII spaces in raw logs and prevent
+// bidi controls from reordering nearby fields. JSON decoding restores the ID.
+struct AuditFormatter;
+
+impl serde_json::ser::Formatter for AuditFormatter {
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        text: &str,
+    ) -> io::Result<()> {
+        if text.is_ascii() {
+            return writer.write_all(text.as_bytes());
+        }
+        let mut start = 0;
+        for (i, ch) in text.char_indices() {
+            if !ch.is_ascii() && blank_char(ch) {
+                writer.write_all(&text.as_bytes()[start..i])?;
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+                start = i + ch.len_utf8();
+            }
+        }
+        writer.write_all(&text.as_bytes()[start..])
+    }
 }
 
 impl Audit {
@@ -178,7 +368,7 @@ impl Audit {
         let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         entry["timestamp_ms"] = json!(elapsed.as_millis() as u64);
         entry["outcome"] = json!(outcome);
-        serde_json::to_writer(&mut *writer, &entry)?;
+        entry.serialize(&mut serde_json::Serializer::with_formatter(&mut *writer, AuditFormatter))?;
         writer.write_all(b"\n")?;
         writer.flush()
     }
@@ -192,14 +382,19 @@ impl<E: Executor, W: Write> Server<E, W> {
     pub(crate) fn call(&mut self, params: Value) -> io::Result<Result<Value, RpcError>> {
         let mut audit = Audit::default();
         let result = self.invoke(params, &mut audit);
+        if let Err(Failure::InvalidParams(detail)) = &result {
+            audit.invalid = Some(*detail);
+        }
         let outcome = match &result {
             Ok(_) => "ok",
             Err(failure) => failure.code(),
         };
-        audit.record(&mut self.audit, outcome)?;
+        // The host may log serve() errors. Sink details can contain credentials.
+        audit.record(&mut self.audit, outcome)
+            .map_err(|err| io::Error::new(err.kind(), "MCP audit write failed"))?;
         Ok(match result {
             Ok(data) => Ok(content(data.to_string(), false)),
-            Err(Failure::InvalidParams) => Err(RpcError::InvalidParams),
+            Err(Failure::InvalidParams(_)) => Err(RpcError::InvalidParams),
             Err(Failure::Internal) => Err(RpcError::Internal),
             Err(failure) => Ok(content(failure.code().into(), true)),
         })
@@ -207,35 +402,27 @@ impl<E: Executor, W: Write> Server<E, W> {
 
     fn invoke(&mut self, params: Value, audit: &mut Audit) -> Result<Value, Failure> {
         self.refresh_grants();
-        if !params["name"].is_string()
-            || params.get("arguments").is_some_and(|args| !args.is_object())
-        {
-            return Err(Failure::InvalidParams);
-        }
-        let call: Call = serde_json::from_value(params).map_err(|_| Failure::InvalidParams)?;
-        audit.tool = Some(call.name);
-        if matches!(call.name, Tool::ListConnections) {
-            if !call.arguments.is_empty() {
-                return Err(Failure::InvalidParams);
-            }
+        let (tool, args) = parse_call(params).map_err(Failure::InvalidParams)?;
+        audit.tool = Some(tool.name());
+        let Some((id, request)) = parse_request(tool, args).map_err(Failure::InvalidParams)? else {
             let connections: Vec<_> = self.grants.values().map(|g| json!({
                 "id": g.profile.id, "name":g.profile.name,
                 "driver":g.profile.driver, "access":g.access,
             })).collect();
             return Ok(Value::Array(connections));
-        }
-
-        let tool = call.name;
-        let (id, request) = call.request()?;
+        };
         let grant = self.grants.get(&id).ok_or(Failure::Unauthorized)?;
-        audit.connection_id = Some(id);
+        audit.connection_id = audit_connection_id(id);
         audit.access = Some(grant.access);
         match &request {
             Request::Describe { table } => {
                 let needs_schema = grant.profile.driver == Driver::Postgres;
                 let has_schema = !table.schema.is_empty();
-                if needs_schema != has_schema {
-                    return Err(Failure::InvalidParams);
+                if needs_schema && !has_schema {
+                    return Err(Failure::InvalidParams(ParamError::Missing("schema")));
+                }
+                if !needs_schema && has_schema {
+                    return Err(Failure::InvalidParams(ParamError::InvalidValue("schema")));
                 }
             }
             Request::Query { sql } => {

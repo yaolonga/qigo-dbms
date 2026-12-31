@@ -2,7 +2,7 @@ use crate::{
     frame::{self, Frame},
     tools, Executor, Server,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::{self, BufRead, Write};
 
 const PROTOCOLS: [&str; 2] = ["2025-11-25", "2025-06-18"];
@@ -37,11 +37,17 @@ impl RpcError {
     }
 }
 
-fn validate_params(params: &mut Value) -> bool {
-    let Some(obj) = params.as_object_mut() else {
-        return false;
+// Only omission defaults to an empty object. Metadata never reaches a tool.
+fn parse_params(value: Option<Value>) -> Option<Map<String, Value>> {
+    let mut params = match value {
+        None => Map::new(),
+        Some(Value::Object(params)) => params,
+        Some(_) => return None,
     };
-    obj.remove("_meta").is_none_or(|meta| meta.is_object())
+    if params.remove("_meta").is_some_and(|meta| !meta.is_object()) {
+        return None;
+    }
+    Some(params)
 }
 
 fn nonempty(value: &Value) -> bool {
@@ -73,27 +79,29 @@ impl<E: Executor, W: Write> Server<E, W> {
         let Some(object) = message.as_object_mut() else {
             return Ok(Some(RpcError::InvalidRequest.reply(Value::Null)));
         };
-        let id = object.remove("id");
-        if id.as_ref().is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64()) {
-            return Ok(Some(RpcError::InvalidRequest.reply(Value::Null)));
-        }
+        // A missing ID denotes a notification. An explicit null is an invalid ID.
+        let id = match object.remove("id") {
+            None => None,
+            Some(id) if id.is_string() || id.is_i64() || id.is_u64() => Some(id),
+            Some(_) => return Ok(Some(RpcError::InvalidRequest.reply(Value::Null))),
+        };
         let Some(Value::String(method)) = object.remove("method") else {
             return Ok(Some(RpcError::InvalidRequest.reply(id.unwrap_or_default())));
         };
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || method.is_empty()
+            || !tools::valid_name(&method)
             || object.contains_key("error")
             || object.contains_key("result")
         {
             return Ok(Some(RpcError::InvalidRequest.reply(id.unwrap_or_default())));
         }
-        let mut params = object.remove("params").unwrap_or_else(|| json!({}));
-        let valid = validate_params(&mut params);
+        let Some(params) = parse_params(object.remove("params")) else {
+            return Ok(id.map(|id| RpcError::InvalidParams.reply(id)));
+        };
         let Some(id) = id else {
             // Notifications can never trigger a tool or receive a reply.
             if method == "notifications/initialized"
-                && valid
-                && params == json!({})
+                && params.is_empty()
                 && self.phase == Phase::Initializing
             {
                 self.phase = Phase::Ready;
@@ -102,16 +110,15 @@ impl<E: Executor, W: Write> Server<E, W> {
         };
 
         let result = match method.as_str() {
-            _ if !valid => Err(RpcError::InvalidParams),
-            "ping" if params == json!({}) => Ok(json!({})),
+            "ping" if params.is_empty() => Ok(json!({})),
             "ping" => Err(RpcError::InvalidParams),
-            "initialize" => self.initialize(&params),
+            "initialize" => self.initialize(&Value::Object(params)),
             "tools/list" | "tools/call" if self.phase != Phase::Ready => {
                 Err(RpcError::NotInitialized)
             }
-            "tools/list" if params == json!({}) => Ok(tools::list()),
+            "tools/list" if params.is_empty() => Ok(tools::list()),
             "tools/list" => Err(RpcError::InvalidParams),
-            "tools/call" => self.call(params)?,
+            "tools/call" => self.call(Value::Object(params))?,
             _ => Err(RpcError::MethodNotFound),
         };
         Ok(Some(match result {
