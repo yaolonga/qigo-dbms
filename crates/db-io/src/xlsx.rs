@@ -4,6 +4,8 @@ use std::io::{self, BufRead, ErrorKind, Read, Write};
 
 const MAX_COLUMNS: usize = 16_384;
 const MAX_ROWS: usize = 1_048_576;
+const MAX_CELL_UNITS: usize = 32_767;
+const XML_BLOCK_BYTES: usize = 8192;
 
 const CONTENT_TYPES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
@@ -21,44 +23,25 @@ const SHEET_END: &[u8] = b"</sheetData></worksheet>";
 ///
 /// Export streams rows using a ZIP data descriptor. Import buffers a bounded
 /// ZIP to locate the central directory, then delivers worksheet rows one at a time.
+/// Headers, values, formula bodies and individual phonetic runs each allow
+/// 32,767 UTF-16 code units. Phonetic annotations are not displayed values.
+/// String values decode SpreadsheetML `_xHHHH_` escapes once. Export protects
+/// literal escape patterns. XML-forbidden characters remain invalid.
+/// Missing cells are NULL. Import uses cached results without evaluating formulas.
+/// Text and CDATA are decoded in bounded spans after ZIP and UTF-8 validation.
+/// Numeric and boolean caches are checked across XML fragments and retain their spelling.
+/// Export keeps dates and numbers outside the spreadsheet precision or exponent
+/// limits as inline text. No date style or floating-point conversion is applied.
 pub struct Xlsx;
 
 impl Exporter for Xlsx {
     fn begin(&self, options: &ExportOptions<'_>, out: &mut dyn Write) -> io::Result<()> {
-        // A zero-width source has no representable worksheet header. Keeping
-        // this direction unsupported also preserves the registry's existing
-        // no-poll behavior for an empty column set.
-        if options.columns.is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "xlsx requires at least one column",
-            ));
-        }
-        if options.columns.len() > MAX_COLUMNS {
-            return Err(invalid_input("xlsx has more than 16,384 columns"));
-        }
-
         ARCHIVE.with(|slot| {
             let mut slot = slot.borrow_mut();
+            // A previous source may have stopped without calling finish.
             *slot = None;
-            let mut archive = Archive::new();
-            let result = (|| {
-                archive.add_static("[Content_Types].xml", CONTENT_TYPES, out)?;
-                archive.add_static("_rels/.rels", ROOT_RELS, out)?;
-                archive.add_static("xl/workbook.xml", WORKBOOK, out)?;
-                archive.add_static("xl/_rels/workbook.xml.rels", WORKBOOK_RELS, out)?;
-                archive.start_worksheet(out)?;
-                archive.sheet_bytes(SHEET_START, out)?;
-                for (column, name) in options.columns.iter().enumerate() {
-                    write_text_cell(&mut archive, out, column, 1, name)?;
-                }
-                archive.sheet_bytes(b"</row>", out)
-            })();
-
-            if result.is_ok() {
-                *slot = Some(archive);
-            }
-            result
+            *slot = Some(Archive::begin(options.columns, out)?);
+            Ok(())
         })
     }
 
@@ -97,10 +80,13 @@ impl Exporter for Xlsx {
 
 struct Archive {
     entries: Vec<Entry>,
+    columns: usize,
+    last_row: usize,
     worksheet: usize,
     offset: u64,
     sheet_size: u64,
     sheet_crc: u32,
+    pending: Vec<u8>,
 }
 
 struct Entry {
@@ -112,14 +98,39 @@ struct Entry {
 }
 
 impl Archive {
-    fn new() -> Self {
-        Self {
+    fn begin(columns: &[String], out: &mut dyn Write) -> io::Result<Self> {
+        // Reject an unrepresentable header before writing or polling any rows.
+        if columns.is_empty() {
+            return Err(unsupported("xlsx requires at least one column"));
+        }
+        if columns.len() > MAX_COLUMNS {
+            return Err(invalid_input("xlsx has more than 16,384 columns"));
+        }
+        for name in columns {
+            validate_cell(name)?;
+        }
+        let mut archive = Self {
             entries: Vec::with_capacity(5),
+            columns: columns.len(),
+            last_row: 1,
             worksheet: 0,
             offset: 0,
             sheet_size: 0,
             sheet_crc: !0,
+            pending: Vec::with_capacity(XML_BLOCK_BYTES),
+        };
+        archive.add_static("[Content_Types].xml", CONTENT_TYPES, out)?;
+        archive.add_static("_rels/.rels", ROOT_RELS, out)?;
+        archive.add_static("xl/workbook.xml", WORKBOOK, out)?;
+        archive.add_static("xl/_rels/workbook.xml.rels", WORKBOOK_RELS, out)?;
+        archive.start_worksheet(out)?;
+        archive.sheet_bytes(SHEET_START, out)?;
+        for (column, name) in columns.iter().enumerate() {
+            write_text_cell(&mut archive, out, column, 1, name)?;
         }
+        archive.sheet_bytes(b"</row>", out)?;
+        archive.drain_sheet(out)?;
+        Ok(archive)
     }
 
     fn add_static(
@@ -169,7 +180,9 @@ impl Archive {
         Ok(())
     }
 
-    fn sheet_bytes(&mut self, bytes: &[u8], out: &mut dyn Write) -> io::Result<()> {
+    // Coalesce small XML escapes and split long fields. Drain at row boundaries
+    // so a write failure still stops the source before it yields another row.
+    fn sheet_bytes(&mut self, mut bytes: &[u8], out: &mut dyn Write) -> io::Result<()> {
         let next = self
             .sheet_size
             .checked_add(bytes.len() as u64)
@@ -177,10 +190,23 @@ impl Archive {
         if next > u32::MAX as u64 {
             return Err(invalid_input("xlsx worksheet exceeds ZIP32 size"));
         }
-        out.write_all(bytes)?;
-        self.offset += bytes.len() as u64;
         self.sheet_size = next;
-        self.sheet_crc = crc32_update(self.sheet_crc, bytes);
+        while !bytes.is_empty() {
+            let count = bytes.len().min(XML_BLOCK_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+            if self.pending.len() == XML_BLOCK_BYTES {
+                self.drain_sheet(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_sheet(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        out.write_all(&self.pending)?;
+        self.offset += self.pending.len() as u64;
+        self.sheet_crc = crc32_update(self.sheet_crc, &self.pending);
+        self.pending.clear();
         Ok(())
     }
 
@@ -189,8 +215,20 @@ impl Archive {
             .checked_add(2)
             .filter(|number| *number <= MAX_ROWS)
             .ok_or_else(|| invalid_input("xlsx has more than 1,048,576 rows"))?;
+        // Direct Exporter callers may leave gaps, but repeated or decreasing
+        // row numbers would make the worksheet unreadable on import.
+        if row_number <= self.last_row {
+            return Err(invalid_input("non-increasing xlsx row index"));
+        }
         if row.len() > MAX_COLUMNS {
             return Err(invalid_input("xlsx has more than 16,384 columns"));
+        }
+        if row.len() != self.columns {
+            return Err(invalid("xlsx row width differs from header"));
+        }
+        // A validation failure must not leave the start of this row in the ZIP.
+        for value in row.iter().flatten() {
+            validate_cell(value)?;
         }
 
         let open = format!("<row r=\"{row_number}\">");
@@ -198,17 +236,21 @@ impl Archive {
         for (column, cell) in row.iter().enumerate() {
             match cell {
                 None => write_null_cell(self, out, column, row_number)?,
-                Some(value) if json::valid_number(value.as_bytes()) => {
+                Some(value) if spreadsheet_number(value) => {
                     write_number_cell(self, out, column, row_number, value)?
                 }
                 Some(value) => write_text_cell(self, out, column, row_number, value)?,
             }
         }
-        self.sheet_bytes(b"</row>", out)
+        self.sheet_bytes(b"</row>", out)?;
+        self.drain_sheet(out)?;
+        self.last_row = row_number;
+        Ok(())
     }
 
     fn finish(&mut self, out: &mut dyn Write) -> io::Result<()> {
         self.sheet_bytes(SHEET_END, out)?;
+        self.drain_sheet(out)?;
         let crc = !self.sheet_crc;
         let size = u32::try_from(self.sheet_size).map_err(|_| invalid_input("xlsx worksheet is too large"))?;
         self.entries[self.worksheet].crc = crc;
@@ -294,7 +336,6 @@ fn write_text_cell(
     row: usize,
     value: &str,
 ) -> io::Result<()> {
-    validate_xml_text(value)?;
     let reference = cell_reference(column, row);
     let prefix = format!(
         "<c r=\"{reference}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">"
@@ -304,14 +345,85 @@ fn write_text_cell(
     archive.sheet_bytes(b"</t></is></c>", out)
 }
 
+// Preserve high-precision identifiers and decimals as text. Count the digits
+// from the first nonzero through the end of the mantissa, including trailing
+// zeros. Check the normalized decimal exponent without rounding through f64.
+fn spreadsheet_number(value: &str) -> bool {
+    if !json::valid_number(value.as_bytes()) {
+        return false;
+    }
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exp)) => {
+            let Ok(exponent) = exp.parse::<i32>() else {
+                return false;
+            };
+            (mantissa, i64::from(exponent))
+        }
+        None => (unsigned, 0),
+    };
+    let point = mantissa.find('.').unwrap_or(mantissa.len());
+    let mut digits = mantissa.bytes().filter(|&b| b != b'.');
+    let Some(first) = digits.position(|b| b != b'0') else {
+        return (-307..=307).contains(&exponent);
+    };
+    let power = exponent + point as i64 - first as i64 - 1;
+    let significant_digits = 1 + digits.take(15).count();
+    (-307..=307).contains(&power) && significant_digits <= 15
+}
+
+// Check the part that fits first. Otherwise a later overflow could mask an
+// invalid token in the same span, depending on where the XML was split.
+fn accept_cell_text(
+    remaining: &mut usize,
+    text: &str,
+    accept: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    if text.len() <= *remaining && text.is_ascii() {
+        *remaining -= text.len();
+    } else {
+        for (index, ch) in text.char_indices() {
+            let Some(left) = remaining.checked_sub(ch.len_utf16()) else {
+                accept(&text[..index])?;
+                return Err(invalid("xlsx cell exceeds 32,767 UTF-16 code units"));
+            };
+            *remaining = left;
+        }
+    }
+    accept(text)
+}
+
+fn validate_cell(value: &str) -> io::Result<()> {
+    // A UTF-8 byte count is an upper bound on the number of UTF-16 units.
+    if value.len() <= MAX_CELL_UNITS {
+        return validate_xml_text(value);
+    }
+    let mut remaining = MAX_CELL_UNITS;
+    accept_cell_text(&mut remaining, value, validate_xml_text)
+}
+
 fn validate_xml_text(value: &str) -> io::Result<()> {
     if value.chars().any(|ch| !is_xml_char(ch)) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "xlsx text contains an XML 1.0 control character",
-        ));
+        return Err(invalid("xlsx text contains an XML 1.0 control character"));
     }
     Ok(())
+}
+
+// SpreadsheetML ST_Xstring uses a lowercase x and four hex digits per
+// UTF-16 unit. Partial matches are ordinary text, including a lone '_'.
+fn escape_byte(position: usize, byte: u8) -> bool {
+    match position {
+        0 | 6 => byte == b'_',
+        1 => byte == b'x',
+        2..=5 => byte.is_ascii_hexdigit(),
+        _ => false,
+    }
+}
+
+fn starts_escape(text: &str) -> bool {
+    text.as_bytes().get(..7).is_some_and(|prefix| {
+        prefix.iter().enumerate().all(|(i, &b)| escape_byte(i, b))
+    })
 }
 
 fn write_escaped_xml(archive: &mut Archive, out: &mut dyn Write, value: &str) -> io::Result<()> {
@@ -324,6 +436,9 @@ fn write_escaped_xml(archive: &mut Archive, out: &mut dyn Write, value: &str) ->
             '"' => Some("&quot;"),
             '\'' => Some("&apos;"),
             '\r' => Some("&#13;"),
+            // Protect the initial underscore only. The final underscore
+            // can itself start another escape in the original string.
+            '_' if starts_escape(&value[index..]) => Some("_x005F_"),
             _ => None,
         };
         if let Some(replacement) = replacement {
@@ -422,16 +537,38 @@ const MAX_SHARED_STRINGS: usize = 1_048_576;
 const MAX_SHARED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DATA_CELLS: usize = 16 * 1024 * 1024;
 
+// Match read_to_end's retry behavior for the probes on either side of it.
+fn peek_zip(input: &mut dyn BufRead) -> io::Result<(Option<u8>, Option<u8>)> {
+    loop {
+        match input.fill_buf() {
+            Ok(buf) => return Ok((buf.first().copied(), buf.get(1).copied())),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Importer for Xlsx {
     fn import(&self, input: &mut dyn BufRead, sink: &mut ImportSink<'_>) -> io::Result<()> {
-        let prefix = input.fill_buf()?;
-        if !b"PK".starts_with(&prefix[..prefix.len().min(2)]) {
-            // Leave non-ZIP streams available for other formats.
-            return Err(unsupported("xlsx requires a ZIP archive"));
-        }
         let mut bytes = Vec::new();
-        input.take(MAX_ZIP_BYTES as u64).read_to_end(&mut bytes)?;
-        if bytes.len() == MAX_ZIP_BYTES && !input.fill_buf()?.is_empty() {
+        let not_zip = || unsupported("xlsx requires a ZIP archive");
+        match peek_zip(input)? {
+            (None, _) => return Err(invalid("empty xlsx ZIP input")),
+            (Some(b'P'), Some(b'K')) => {}
+            (Some(b'P'), None) => {
+                // Only consume P if the second byte is in another buffer.
+                input.consume(1);
+                match peek_zip(input)?.0 {
+                    Some(b'K') => bytes.push(b'P'),
+                    None => return Err(invalid("truncated xlsx ZIP signature")),
+                    _ => return Err(not_zip()),
+                }
+            }
+            _ => return Err(not_zip()),
+        }
+        let remaining = MAX_ZIP_BYTES - bytes.len();
+        input.take(remaining as u64).read_to_end(&mut bytes)?;
+        if bytes.len() == MAX_ZIP_BYTES && peek_zip(input)?.0.is_some() {
             return Err(invalid("xlsx ZIP exceeds 64 MiB"));
         }
         let parts = zip::read(&bytes)?;
@@ -481,10 +618,26 @@ mod zip {
         }
     }
 
+    // An extra field is a sequence of (id, length, payload) records. A
+    // subrecord must fit inside the declared extra area, even for unknown ids.
+    fn check_extra(mut extra: &[u8]) -> io::Result<()> {
+        while !extra.is_empty() {
+            let header = take(&mut extra, 4)
+                .map_err(|_| invalid("truncated xlsx ZIP extra field header"))?;
+            take(&mut extra, u16_at(header, 2) as usize)
+                .map_err(|_| invalid("truncated xlsx ZIP extra field data"))?;
+            if u16_at(header, 0) == 1 {
+                return Err(unsupported("xlsx ZIP64 extra field is unsupported"));
+            }
+        }
+        Ok(())
+    }
+
     struct Record<'a> {
         offset: usize,
         name: &'a [u8],
-        flags: u16,
+        // Version needed, flags, method and DOS modification time/date.
+        metadata: &'a [u8],
         // CRC32, compressed and uncompressed lengths, in on-disk order.
         fields: &'a [u8],
     }
@@ -500,15 +653,31 @@ mod zip {
             return Err(unsupported("unsupported xlsx ZIP flags, encryption or split archive"));
         }
         let name = take(directory, u16_at(header, 28) as usize)?;
-        take(directory, u16_at(header, 30) as usize)?;
-        take(directory, u16_at(header, 32) as usize)?;
-        if name.is_empty() || u32_at(header, 20) != u32_at(header, 24) {
+        check_extra(take(directory, u16_at(header, 30) as usize)?)?;
+        let comment = take(directory, u16_at(header, 32) as usize)?;
+        if name.is_empty() || name.contains(&0) || u32_at(header, 20) != u32_at(header, 24) {
             return Err(invalid("invalid stored xlsx ZIP name or size"));
+        }
+        // Interpret external attributes only for known creator systems.
+        let is_directory = name.ends_with(b"/")
+            || match header[5] {
+                0 | 10 => header[38] & 0x10 != 0, // DOS or Windows NTFS
+                3 => u16_at(header, 40) & 0xf000 == 0x4000, // Unix S_IFDIR
+                _ => false,
+            };
+        if is_directory && u32_at(header, 24) != 0 {
+            return Err(invalid("xlsx ZIP directory entry contains data"));
+        }
+        // Bit 11 declares UTF-8 for both the file name and the entry comment.
+        if flags & 0x0800 != 0
+            && (std::str::from_utf8(name).is_err() || std::str::from_utf8(comment).is_err())
+        {
+            return Err(invalid("invalid UTF-8 xlsx ZIP entry name or comment"));
         }
         Ok(Record {
             offset: u32_at(header, 42) as usize,
             name,
-            flags,
+            metadata: &header[6..16],
             fields: &header[16..28],
         })
     }
@@ -520,11 +689,11 @@ mod zip {
         }
         check_method(u16_at(header, 8))?;
         let name = take(local, u16_at(header, 26) as usize)?;
-        take(local, u16_at(header, 28) as usize)?;
-        if name != entry.name || u16_at(header, 6) != entry.flags {
+        check_extra(take(local, u16_at(header, 28) as usize)?)?;
+        if name != entry.name || &header[4..14] != entry.metadata {
             return Err(invalid("xlsx ZIP local and central headers disagree"));
         }
-        let descriptor = entry.flags & 8 != 0;
+        let descriptor = u16_at(header, 6) & 8 != 0;
         if &header[14..26] != entry.fields && !(descriptor && header[14..26] == [0; 12]) {
             return Err(invalid("xlsx ZIP local CRC or size mismatch"));
         }
@@ -544,28 +713,45 @@ mod zip {
         Ok(data)
     }
 
+    // A comment may itself end with an apparent end record. Check fixed
+    // fields only during the scan, then parse the central directory once.
+    fn directory(bytes: &[u8]) -> io::Result<(usize, usize, &[u8])> {
+        let mut error = None;
+        let earliest = bytes.len().saturating_sub(22 + u16::MAX as usize);
+        for end in (earliest..bytes.len()).rev() {
+            let tail = &bytes[end..];
+            if tail.len() < 22 || !tail.starts_with(b"PK\x05\x06")
+                || tail.len() != 22 + u16_at(tail, 20) as usize
+            {
+                continue;
+            }
+            let count = u16_at(tail, 10) as usize;
+            let start = u32_at(tail, 16) as usize;
+            let size = u32_at(tail, 12) as usize;
+            if u32_at(tail, 4) != 0 || count == u16::MAX as usize {
+                error.get_or_insert_with(|| unsupported("split or ZIP64 xlsx archive is unsupported"));
+            } else if count > MAX_ZIP_ENTRIES || count != u16_at(tail, 8) as usize {
+                error.get_or_insert_with(|| invalid("invalid or excessive xlsx ZIP entry count"));
+            } else if end.checked_sub(start) != Some(size) || (count == 0 && end != 0) {
+                error.get_or_insert_with(|| invalid("invalid xlsx ZIP central directory bounds"));
+            } else if count > 0
+                && (start < count * 31
+                    || size < count * 47
+                    || !bytes[start..end].starts_with(b"PK\x01\x02"))
+            {
+                // A nonempty name takes at least one byte beyond each
+                // 30-byte local and 46-byte central header. A comment can
+                // mimic the end record even with consistent offsets.
+                error.get_or_insert_with(|| invalid("invalid xlsx ZIP directory range or signature"));
+            } else {
+                return Ok((count, start, &bytes[start..end]));
+            }
+        }
+        Err(error.unwrap_or_else(|| invalid("missing or truncated xlsx ZIP end record")))
+    }
+
     pub(super) fn read(bytes: &[u8]) -> io::Result<Parts<'_>> {
-        // An end record can be followed by at most 65535 comment bytes.
-        let end = (bytes.len().saturating_sub(22 + u16::MAX as usize)..bytes.len())
-            .rev()
-            .find(|&i| {
-                let tail = &bytes[i..];
-                tail.len() >= 22 && tail.starts_with(b"PK\x05\x06")
-                    && tail.len() == 22 + u16_at(tail, 20) as usize
-            })
-            .ok_or_else(|| invalid("missing or truncated xlsx ZIP end record"))?;
-        let trailer = &bytes[end..];
-        let count = u16_at(trailer, 10) as usize;
-        if u32_at(trailer, 4) != 0 || count == u16::MAX as usize {
-            return Err(unsupported("split or ZIP64 xlsx archive is unsupported"));
-        }
-        if count > MAX_ZIP_ENTRIES || count != u16_at(trailer, 8) as usize {
-            return Err(invalid("invalid or excessive xlsx ZIP entry count"));
-        }
-        let start = u32_at(trailer, 16) as usize;
-        let mut directory = bytes.get(start..end)
-            .filter(|slice| slice.len() == u32_at(trailer, 12) as usize)
-            .ok_or_else(|| invalid("invalid xlsx ZIP central directory bounds"))?;
+        let (count, start, mut directory) = directory(bytes)?;
         let mut records = Vec::with_capacity(count);
         let mut names = HashSet::new();
         for _ in 0..count {
@@ -609,8 +795,34 @@ mod zip {
 // Pull just enough UTF-8 XML for the current row. Element matching uses the
 // full qualified name, while worksheet code works with local names.
 mod xml {
-    use super::{invalid, io, is_xml_char, validate_xml_text};
+    use super::{
+        accept_cell_text, escape_byte, invalid, io, is_xml_char, validate_xml_text,
+        MAX_CELL_UNITS, XML_BLOCK_BYTES,
+    };
     use std::borrow::Cow;
+
+    // A single displayed string can span multiple <r> runs, CDATA sections
+    // and text events. Charge only newly decoded text, before appending it.
+    pub(super) struct CellText {
+        pub value: String,
+        remaining: usize,
+    }
+
+    impl CellText {
+        pub fn new() -> Self {
+            Self {
+                value: String::new(),
+                remaining: MAX_CELL_UNITS,
+            }
+        }
+
+        fn append(&mut self, text: &str) -> io::Result<()> {
+            accept_cell_text(&mut self.remaining, text, |part| {
+                self.value.push_str(part);
+                Ok(())
+            })
+        }
+    }
 
     pub(super) struct Tag<'a> {
         pub name: &'a str,
@@ -624,20 +836,31 @@ mod xml {
         }
     }
 
-    enum Event<'a> {
-        Start(Tag<'a>),
-        Text(Cow<'a, str>),
-        End,
-    }
-
     pub(super) struct Reader<'a> {
         rest: &'a str,
         stack: Vec<&'a str>,
         empty: bool,
     }
 
-    fn space(c: char) -> bool {
+    pub(super) fn space(c: char) -> bool {
         matches!(c, ' ' | '\t' | '\r' | '\n')
+    }
+
+    // XML 1.0 (fifth edition), NameStartChar without ':'. A qualified
+    // name permits one colon between two independently valid parts.
+    fn name_start(ch: char) -> bool {
+        matches!(ch,
+            'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}'
+            | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}'
+            | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
+            | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}'
+        )
+    }
+
+    fn name_char(ch: char) -> bool {
+        name_start(ch)
+            || matches!(ch, '-' | '.' | '0'..='9' | '·' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
     }
 
     impl<'a> Reader<'a> {
@@ -648,6 +871,10 @@ mod xml {
                 stack: Vec::new(),
                 empty: false,
             };
+            if let Some(rest) = xml.rest.strip_prefix("<?xml").filter(|s| s.starts_with(space)) {
+                xml.rest = rest;
+                xml.declaration()?;
+            }
             if xml.child()?.is_none_or(|tag| tag.name != root) {
                 return Err(invalid("missing or unexpected xlsx XML root"));
             }
@@ -663,32 +890,114 @@ mod xml {
 
         // Read one direct child, or consume the parent's closing tag.
         pub fn child(&mut self) -> io::Result<Option<Tag<'a>>> {
-            loop {
-                match self.next()? {
-                    Event::Start(tag) => return Ok(Some(tag)),
-                    Event::End => return Ok(None),
-                    Event::Text(text) if text.chars().all(space) => {}
-                    Event::Text(_) => return Err(invalid("unexpected text in xlsx XML")),
+            self.next_tag(|text| {
+                if !text.chars().all(space) {
+                    return Err(invalid("unexpected text in xlsx XML"));
                 }
+                Ok(())
+            })
+        }
+
+        // In worksheets, rows, cells and shared string tables, the optional
+        // extension list is the last child. Its contents are not sheet data.
+        pub fn child_before_extensions(&mut self, parent: &str) -> io::Result<Option<Tag<'a>>> {
+            let child = self.child()?;
+            if child.as_ref().is_some_and(|tag| tag.name == "extLst") {
+                self.skip()?;
+                if self.child()?.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected element after xlsx {parent} extensions"),
+                    ));
+                }
+                return Ok(None);
             }
+            Ok(child)
         }
 
         pub fn skip(&mut self) -> io::Result<()> {
             let depth = self.stack.len();
             while self.stack.len() >= depth {
-                self.next()?;
+                self.next_tag(|_| Ok(()))?;
             }
             Ok(())
         }
 
-        pub fn append_text(&mut self, value: &mut String) -> io::Result<()> {
-            loop {
-                match self.next()? {
-                    Event::End => return Ok(()),
-                    Event::Text(text) => value.push_str(&text),
-                    Event::Start(_) => return Err(invalid("nested markup in xlsx XML value")),
-                }
+        // Bound decoded fields that need no retained copy of the full text.
+        pub fn bounded_text(
+            &mut self,
+            nested_error: &'static str,
+            mut emit: impl FnMut(&str) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut remaining = MAX_CELL_UNITS;
+            let child = self.next_tag(|text| accept_cell_text(&mut remaining, text, &mut emit))?;
+            if child.is_some() {
+                return Err(invalid(nested_error));
             }
+            Ok(())
+        }
+
+        // Decode each ST_Xstring independently after XML decoding. Carry
+        // only an incomplete ASCII escape and a possible high surrogate
+        // between text spans. Never scan the emitted text a second time.
+        pub fn string_text(
+            &mut self,
+            nested_error: &'static str,
+            mut emit: impl FnMut(&str) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut prefix = String::new();
+            let mut high = None;
+            let unpaired = || invalid("unpaired xlsx string surrogate");
+            let child = self.next_tag(|mut text| {
+                while let Some(&byte) = text.as_bytes().first() {
+                    if !escape_byte(prefix.len(), byte) {
+                        if high.is_some() {
+                            return Err(unpaired());
+                        }
+                        if !prefix.is_empty() {
+                            emit(&prefix)?;
+                            prefix.clear();
+                        }
+                        // Leave a mismatched '_' for the next candidate.
+                        let end = text.find('_').unwrap_or(text.len());
+                        emit(&text[..end])?;
+                        text = &text[end..];
+                        continue;
+                    }
+                    prefix.push(char::from(byte));
+                    text = &text[1..]; // Matched bytes are always ASCII.
+                    if prefix.len() == 7 {
+                        let unit = u16::from_str_radix(&prefix[2..6], 16)
+                            .map_err(|_| invalid("invalid xlsx string escape"))?;
+                        prefix.clear();
+                        if high.is_none() && (0xd800..=0xdbff).contains(&unit) {
+                            high = Some(unit);
+                            continue;
+                        }
+                        let units = high.take().into_iter().chain([unit]);
+                        let ch = char::decode_utf16(units)
+                            .next()
+                            .and_then(Result::ok)
+                            .ok_or_else(unpaired)?;
+                        if !is_xml_char(ch) {
+                            return Err(invalid("xlsx escape contains an XML 1.0 control character"));
+                        }
+                        emit(ch.encode_utf8(&mut [0; 4]))?;
+                    }
+                }
+                Ok(())
+            })?;
+            if child.is_some() {
+                return Err(invalid(nested_error));
+            }
+            if high.is_some() {
+                return Err(unpaired());
+            }
+            emit(&prefix)
+        }
+
+        pub fn append_string(&mut self, cell: &mut CellText) -> io::Result<()> {
+            self.string_text("nested markup in xlsx XML value", |text| cell.append(text))
         }
 
         fn eat(&mut self, prefix: &str) -> bool {
@@ -708,18 +1017,70 @@ mod xml {
             Ok(value)
         }
 
-        fn name(&mut self) -> io::Result<&'a str> {
-            let len = self.rest.bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-'))
-                .count();
-            let (name, rest) = self.rest.split_at(len);
-            if name.matches(':').count() > 1 || !name.split(':').all(|part| {
-                part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            }) {
+        fn name_part(&mut self) -> io::Result<()> {
+            if !self.rest.starts_with(name_start) {
                 return Err(invalid("invalid xlsx XML name"));
             }
-            self.rest = rest;
-            Ok(name)
+            self.rest = self.rest.trim_start_matches(name_char);
+            Ok(())
+        }
+
+        fn name(&mut self) -> io::Result<&'a str> {
+            let start = self.rest;
+            self.name_part()?;
+            if self.eat(":") {
+                self.name_part()?;
+                if self.rest.starts_with(':') {
+                    return Err(invalid("invalid xlsx XML name"));
+                }
+            }
+            Ok(&start[..start.len() - self.rest.len()])
+        }
+
+        fn attribute(&mut self) -> io::Result<(&'a str, &'a str)> {
+            let key = self.name()?;
+            self.rest = self.rest.trim_start_matches(space);
+            if !self.eat("=") {
+                return Err(invalid("missing xlsx XML attribute value"));
+            }
+            self.rest = self.rest.trim_start_matches(space);
+            let raw = if self.eat("\"") {
+                self.until("\"")?
+            } else if self.eat("'") {
+                self.until("'")?
+            } else {
+                return Err(invalid("unquoted xlsx XML attribute"));
+            };
+            if raw.contains('<') {
+                return Err(invalid("invalid xlsx XML attribute value"));
+            }
+            Ok((key, raw))
+        }
+
+        fn declaration(&mut self) -> io::Result<()> {
+            self.rest = self.rest.trim_start_matches(space);
+            if self.attribute()? != ("version", "1.0") {
+                return Err(invalid("expected xlsx XML version 1.0"));
+            }
+            let mut encoding = false;
+            let mut standalone = false;
+            loop {
+                let before = self.rest.len();
+                self.rest = self.rest.trim_start_matches(space);
+                if self.eat("?>") {
+                    return Ok(());
+                }
+                if before == self.rest.len() || standalone {
+                    return Err(invalid("invalid xlsx XML declaration"));
+                }
+                match self.attribute()? {
+                    ("encoding", value) if !encoding && value.eq_ignore_ascii_case("UTF-8") => {
+                        encoding = true;
+                    }
+                    ("standalone", "yes" | "no") => standalone = true,
+                    _ => return Err(invalid("invalid xlsx XML declaration or non-UTF-8 encoding")),
+                }
+            }
         }
 
         fn start(&mut self) -> io::Result<Tag<'a>> {
@@ -738,52 +1099,56 @@ mod xml {
                 if before == self.rest.len() || attributes.len() >= 128 {
                     return Err(invalid("invalid or excessive xlsx XML attributes"));
                 }
-                let key = self.name()?;
-                self.rest = self.rest.trim_start_matches(space);
-                if !self.eat("=") || attributes.iter().any(|(old, _)| *old == key) {
-                    return Err(invalid("missing or duplicate xlsx XML attribute"));
+                let (key, raw) = self.attribute()?;
+                if attributes.iter().any(|(old, _)| *old == key) {
+                    return Err(invalid("duplicate xlsx XML attribute"));
                 }
-                self.rest = self.rest.trim_start_matches(space);
-                let raw = if self.eat("\"") {
-                    self.until("\"")?
-                } else if self.eat("'") {
-                    self.until("'")?
+                let value = if raw.contains(['&', '\r']) {
+                    let mut value = String::new();
+                    decode(raw, Content::Attribute, &mut |part| {
+                        value.push_str(part);
+                        Ok(())
+                    })?;
+                    Cow::Owned(value)
                 } else {
-                    return Err(invalid("unquoted xlsx XML attribute"));
+                    Cow::Borrowed(raw)
                 };
-                if raw.contains('<') {
-                    return Err(invalid("invalid xlsx XML attribute value"));
-                }
-                attributes.push((key, decode(raw)?));
+                attributes.push((key, value));
             }
             self.stack.push(name);
             let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
             Ok(Tag { name: local, attributes })
         }
 
-        fn next(&mut self) -> io::Result<Event<'a>> {
+        // Deliver decoded spans as they arrive. Even a single XML text node
+        // can exceed the cell limit by many MiB. Do not build a copy of it.
+        fn next_tag(
+            &mut self,
+            mut emit: impl FnMut(&str) -> io::Result<()>,
+        ) -> io::Result<Option<Tag<'a>>> {
             if self.empty {
                 self.empty = false;
                 self.stack.pop();
-                return Ok(Event::End);
+                return Ok(None);
             }
             loop {
                 if self.rest.is_empty() {
                     return if self.stack.is_empty() {
-                        Ok(Event::End)
+                        Ok(None)
                     } else {
                         Err(invalid("unclosed xlsx XML element"))
                     };
                 }
                 if !self.eat("<") {
-                    let len = self.rest.find('<').unwrap_or(self.rest.len());
-                    let (text, rest) = self.rest.split_at(len);
-                    self.rest = rest;
-                    validate_xml_text(text)?;
-                    if text.contains("]]>") {
-                        return Err(invalid("unexpected CDATA end in xlsx XML"));
+                    if self.stack.is_empty() {
+                        self.rest = self.rest.trim_start_matches(space);
+                        if !self.rest.is_empty() && !self.rest.starts_with('<') {
+                            return Err(invalid("unexpected text outside xlsx XML root"));
+                        }
+                    } else {
+                        self.rest = decode(self.rest, Content::Text, &mut emit)?;
                     }
-                    return Ok(Event::Text(decode(text)?));
+                    continue;
                 }
                 if self.eat("/") {
                     let name = self.name()?;
@@ -791,10 +1156,15 @@ mod xml {
                     if !self.eat(">") || self.stack.pop() != Some(name) {
                         return Err(invalid("mismatched xlsx XML closing tag"));
                     }
-                    return Ok(Event::End);
+                    return Ok(None);
                 }
                 if self.eat("?") {
-                    self.name()?;
+                    let target = self.name()?;
+                    if target.eq_ignore_ascii_case("xml")
+                        || !(self.rest.starts_with(space) || self.rest.starts_with("?>"))
+                    {
+                        return Err(invalid("misplaced xlsx XML declaration or invalid instruction"));
+                    }
                     self.until("?>")?;
                 } else if self.eat("!--") {
                     let comment = self.until("-->")?;
@@ -805,65 +1175,101 @@ mod xml {
                     if self.stack.is_empty() {
                         return Err(invalid("CDATA outside xlsx XML root"));
                     }
-                    return Ok(Event::Text(normalize(self.until("]]>")?)));
+                    self.rest = decode(self.rest, Content::Cdata, &mut emit)?;
                 } else if self.eat("!") {
                     return Err(invalid("DTD and declarations are forbidden in xlsx XML"));
                 } else {
-                    return self.start().map(Event::Start);
+                    return self.start().map(Some);
                 }
             }
         }
     }
 
-    // Normalize literal XML line endings before expanding character references:
-    // the exporter's &#13; must survive a round trip, including before a newline.
-    fn normalize(text: &str) -> Cow<'_, str> {
-        if text.contains('\r') {
-            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-        } else {
-            Cow::Borrowed(text)
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Content {
+        Text,
+        Cdata,
+        Attribute,
     }
 
-    fn decode(raw: &str) -> io::Result<Cow<'_, str>> {
-        let normalized = normalize(raw);
-        if !normalized.contains('&') {
-            return Ok(normalized);
-        }
-        let mut text = normalized.as_ref();
-        let mut result = String::new();
-        while let Some((before, rest)) = text.split_once('&') {
-            result.push_str(before);
-            let (entity, after) = rest.split_once(';')
-                .ok_or_else(|| invalid("unterminated xlsx XML entity"))?;
-            let value = match entity {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                _ => {
-                    let (digits, radix) = if let Some(hex) = entity.strip_prefix("#x") {
-                        (hex, 16)
-                    } else if let Some(decimal) = entity.strip_prefix('#') {
-                        (decimal, 10)
-                    } else {
-                        return Err(invalid("unknown xlsx XML entity"));
-                    };
-                    if digits.starts_with('+') {
-                        return Err(invalid("invalid xlsx XML character reference"));
-                    }
-                    u32::from_str_radix(digits, radix).ok()
-                        .and_then(char::from_u32)
-                        .filter(|&c| is_xml_char(c))
-                        .ok_or_else(|| invalid("invalid xlsx XML character reference"))?
+    // Emit bounded spans before inspecting later markup. Look ahead in the
+    // original input so that CRLF, UTF-8, entities and ]]> stay intact even
+    // at a span boundary. Attribute values already exclude their quotes.
+    fn decode<'a>(
+        mut text: &'a str,
+        kind: Content,
+        emit: &mut impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<&'a str> {
+        while !text.is_empty() {
+            let mut end = 0;
+            for ch in text.chars() {
+                if end + ch.len_utf8() > XML_BLOCK_BYTES
+                    || ch == '\r'
+                    || !is_xml_char(ch)
+                    || (kind != Content::Cdata && ch == '&')
+                    || (kind == Content::Text && ch == '<')
+                    || (kind != Content::Attribute && ch == ']' && text[end..].starts_with("]]>"))
+                {
+                    break;
                 }
-            };
-            result.push(value);
-            text = after;
+                end += ch.len_utf8();
+            }
+            if end > 0 {
+                emit(&text[..end])?;
+                text = &text[end..];
+            } else if let Some(rest) = text.strip_prefix('\r') {
+                // Normalize only literal line endings. A referenced CR survives.
+                emit("\n")?;
+                text = rest.strip_prefix('\n').unwrap_or(rest);
+            } else if let Some(rest) = text.strip_prefix('&') {
+                let (value, rest) = entity(rest)?;
+                emit(value.encode_utf8(&mut [0; 4]))?;
+                text = rest;
+            } else if text.starts_with('<') {
+                return Ok(text);
+            } else if let Some(rest) = text.strip_prefix("]]>") {
+                if kind != Content::Cdata {
+                    return Err(invalid("unexpected CDATA end in xlsx XML"));
+                }
+                return Ok(rest);
+            } else {
+                return Err(invalid("xlsx text contains an XML 1.0 control character"));
+            }
         }
-        result.push_str(text);
-        Ok(Cow::Owned(result))
+        if kind == Content::Cdata {
+            return Err(invalid("unterminated xlsx XML markup"));
+        }
+        Ok(text)
+    }
+
+    fn entity(text: &str) -> io::Result<(char, &str)> {
+        let end = text.find([';', '&', '<'])
+            .filter(|&i| text.as_bytes()[i] == b';')
+            .ok_or_else(|| invalid("unterminated xlsx XML entity"))?;
+        let value = match &text[..end] {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            reference => {
+                let (digits, radix) = if let Some(hex) = reference.strip_prefix("#x") {
+                    (hex, 16)
+                } else if let Some(decimal) = reference.strip_prefix('#') {
+                    (decimal, 10)
+                } else {
+                    return Err(invalid("unknown xlsx XML entity"));
+                };
+                if digits.starts_with('+') {
+                    return Err(invalid("invalid xlsx XML character reference"));
+                }
+                u32::from_str_radix(digits, radix).ok()
+                    .and_then(char::from_u32)
+                    .filter(|&c| is_xml_char(c))
+                    .ok_or_else(|| invalid("invalid xlsx XML character reference"))?
+            }
+        };
+        Ok((value, &text[end + 1..]))
     }
 }
 
@@ -871,11 +1277,10 @@ fn read_shared_strings(bytes: &[u8]) -> io::Result<Vec<String>> {
     let mut xml = xml::Reader::open(bytes, "sst")?;
     let mut strings = Vec::new();
     // Do not reserve memory from the untrusted count/uniqueCount attributes.
-    while let Some(tag) = xml.child()? {
+    while let Some(tag) = xml.child_before_extensions("shared string table")? {
         match tag.name {
             "si" if strings.len() < MAX_SHARED_STRINGS => strings.push(read_string(&mut xml)?),
             "si" => return Err(invalid("too many xlsx shared strings")),
-            "extLst" => xml.skip()?,
             _ => return Err(invalid("unexpected xlsx shared string element")),
         }
     }
@@ -886,37 +1291,55 @@ fn read_shared_strings(bytes: &[u8]) -> io::Result<Vec<String>> {
 // Both <si> and <is> contain either plain text or rich text runs. Phonetic
 // annotations also have <t> children, but are not part of the displayed text.
 fn read_string(xml: &mut xml::Reader<'_>) -> io::Result<String> {
-    let mut text = String::new();
+    let mut text = xml::CellText::new();
     let mut plain = false;
     let mut rich = false;
+    let mut phonetic = false;
     while let Some(tag) = xml.child()? {
         match tag.name {
-            "t" if !plain && !rich => {
+            "t" if !plain && !rich && !phonetic => {
                 plain = true;
-                xml.append_text(&mut text)?;
+                xml.append_string(&mut text)?;
             }
-            "r" if !plain => {
+            "r" if !plain && !phonetic => {
                 rich = true;
-                let mut has_text = false;
-                while let Some(part) = xml.child()? {
-                    match part.name {
-                        "t" if !has_text => {
-                            xml.append_text(&mut text)?;
-                            has_text = true;
-                        }
-                        "rPr" if !has_text => xml.skip()?,
-                        _ => return Err(invalid("unexpected xlsx rich text element")),
-                    }
+                let mut part = xml.child()?;
+                if part.as_ref().is_some_and(|p| p.name == "rPr") {
+                    xml.skip()?;
+                    part = xml.child()?;
                 }
-                if !has_text {
+                if part.is_none_or(|p| p.name != "t") {
                     return Err(invalid("missing xlsx rich text run value"));
                 }
+                xml.append_string(&mut text)?;
+                if xml.child()?.is_some() {
+                    return Err(invalid("unexpected xlsx rich text element"));
+                }
             }
-            "rPh" | "phoneticPr" => xml.skip()?,
+            "rPh" => {
+                phonetic = true;
+                if xml.child()?.is_none_or(|p| p.name != "t") {
+                    return Err(invalid("missing xlsx phonetic run value"));
+                }
+                let mut remaining = MAX_CELL_UNITS;
+                xml.string_text("nested markup in xlsx phonetic run", |part| {
+                    accept_cell_text(&mut remaining, part, |_| Ok(()))
+                })?;
+                if xml.child()?.is_some() {
+                    return Err(invalid("unexpected xlsx phonetic run element"));
+                }
+            }
+            "phoneticPr" => {
+                xml.skip()?;
+                if xml.child()?.is_some() {
+                    return Err(invalid("unexpected element after xlsx phonetic properties"));
+                }
+                break;
+            }
             _ => return Err(invalid("unexpected xlsx string element")),
         }
     }
-    Ok(text)
+    Ok(text.value)
 }
 
 fn decimal(value: &str) -> io::Result<usize> {
@@ -943,6 +1366,92 @@ fn position(reference: &str) -> io::Result<(usize, usize)> {
     Ok((column - 1, decimal(&reference[letters..])?))
 }
 
+// Shared formula ids label groups of formulas. They never index sharedStrings.
+fn check_formula(tag: &xml::Tag<'_>) -> io::Result<()> {
+    match (tag.attr("t").unwrap_or("normal"), tag.attr("si")) {
+        ("normal" | "array" | "dataTable", None) => Ok(()),
+        ("shared", Some(id)) => {
+            let id = id.trim_matches(xml::space);
+            if id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok() {
+                Ok(())
+            } else {
+                Err(invalid("invalid xlsx shared formula index"))
+            }
+        }
+        _ => Err(invalid("invalid xlsx formula type or shared index")),
+    }
+}
+
+// Import accepts +01, .5 and 1. as well as exponents. Keep the grammar
+// state across XML events, without parsing the value as a machine number.
+#[derive(Clone, Copy)]
+enum CacheToken {
+    Number,
+    Sign,
+    LeadingPoint,
+    Integer,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+    Boolean,
+    Literal(&'static [u8]),
+    End,
+}
+
+impl CacheToken {
+    fn complete(self) -> bool {
+        use CacheToken::*;
+        matches!(self, Integer | Fraction | ExponentDigits | Literal([]) | End)
+    }
+
+    fn next(self, byte: u8) -> Option<Self> {
+        use CacheToken::*;
+        Some(match (self, byte) {
+            (Number | Boolean, b' ' | b'\t' | b'\r' | b'\n') => self,
+            (Number, b'+' | b'-') => Sign,
+            (Number | Sign, b'.') => LeadingPoint,
+            (Number | Sign | Integer, b'0'..=b'9') => Integer,
+            (Integer, b'.') | (LeadingPoint | Fraction, b'0'..=b'9') => Fraction,
+            (Integer | Fraction, b'e' | b'E') => Exponent,
+            (Exponent, b'+' | b'-') => ExponentSign,
+            (Exponent | ExponentSign | ExponentDigits, b'0'..=b'9') => ExponentDigits,
+            (Boolean, b'0' | b'1') => End,
+            (Boolean, b't') => Literal(b"rue"),
+            (Boolean, b'f') => Literal(b"alse"),
+            (Literal([first, rest @ ..]), b) if *first == b => Literal(rest),
+            (_, b' ' | b'\t' | b'\r' | b'\n') if self.complete() => End,
+            _ => return None,
+        })
+    }
+}
+
+fn read_cache(xml: &mut xml::Reader<'_>, kind: &str) -> io::Result<String> {
+    let mut token = match kind {
+        "n" => Some(CacheToken::Number),
+        "b" => Some(CacheToken::Boolean),
+        _ => None, // Dates and errors are opaque.
+    };
+    let bad_token = || invalid(if kind == "b" {
+        "invalid xlsx boolean cache"
+    } else {
+        "invalid xlsx numeric cache"
+    });
+    let mut cache = String::new();
+    xml.bounded_text("nested markup in xlsx XML value", |part| {
+        if let Some(state) = &mut token {
+            *state = part.bytes().try_fold(*state, CacheToken::next).ok_or_else(bad_token)?;
+        }
+        cache.push_str(part);
+        Ok(())
+    })?;
+    // An empty cache denotes NULL. Padding alone is not a token.
+    if !cache.is_empty() && token.is_some_and(|state| !state.complete()) {
+        return Err(bad_token());
+    }
+    Ok(cache)
+}
+
 struct Values<'a> {
     shared: &'a [String],
     // Repeated shared-string references can expand a small archive many times.
@@ -950,41 +1459,68 @@ struct Values<'a> {
 }
 
 impl Values<'_> {
+    fn shared_string(&mut self, xml: &mut xml::Reader<'_>) -> io::Result<String> {
+        // Text may be split by comments, entities or CDATA. Keep only the
+        // running index and whether whitespace has ended the digit sequence.
+        let mut index = None;
+        let mut trailing_space = false;
+        xml.bounded_text("nested markup in xlsx XML value", |part| {
+            for ch in part.chars() {
+                if xml::space(ch) {
+                    trailing_space = index.is_some();
+                } else if !trailing_space && ch.is_ascii_digit() {
+                    // The preceding prefix was below MAX_SHARED_STRINGS.
+                    let next = index.unwrap_or(0) * 10 + usize::from(ch as u8 - b'0');
+                    if next >= self.shared.len() {
+                        return Err(invalid("xlsx shared string index out of range"));
+                    }
+                    index = Some(next);
+                } else {
+                    return Err(invalid("invalid xlsx shared string index"));
+                }
+            }
+            Ok(())
+        })?;
+        let index = index.ok_or_else(|| invalid("invalid xlsx shared string index"))?;
+        let item = &self.shared[index];
+        self.shared_bytes_left = self.shared_bytes_left.checked_sub(item.len())
+            .ok_or_else(|| invalid("expanded xlsx shared strings exceed 64 MiB"))?;
+        Ok(item.clone())
+    }
+
     fn read_cell(&mut self, xml: &mut xml::Reader<'_>, kind: &str) -> io::Result<Cell> {
         if !matches!(kind, "inlineStr" | "s" | "n" | "str" | "b" | "d" | "e") {
             return Err(unsupported("unsupported xlsx cell type"));
         }
         let mut value = None;
-        while let Some(tag) = xml.child()? {
+        let mut formula = false;
+        while let Some(tag) = xml.child_before_extensions("cell")? {
             match tag.name {
                 "is" if kind == "inlineStr" && value.is_none() => {
                     value = Some(read_string(xml)?);
                 }
+                "v" if kind == "s" && value.is_none() => {
+                    value = Some(self.shared_string(xml)?);
+                }
+                "v" if kind == "str" && value.is_none() => {
+                    let mut cache = xml::CellText::new();
+                    xml.append_string(&mut cache)?;
+                    value = Some(cache.value);
+                }
                 "v" if kind != "inlineStr" && value.is_none() => {
-                    xml.append_text(value.insert(String::new()))?;
+                    value = Some(read_cache(xml, kind)?);
                 }
                 // Never execute a formula. Only the cached value is imported.
-                "f" | "extLst" => xml.skip()?,
+                "f" if !formula && value.is_none() && kind != "inlineStr" => {
+                    formula = true;
+                    check_formula(&tag)?;
+                    xml.bounded_text("nested markup in xlsx formula", |_| Ok(()))?;
+                }
+                "f" => return Err(invalid("misplaced or duplicate xlsx formula")),
                 _ => return Err(invalid("unexpected or duplicate xlsx cell value")),
             }
         }
-        let Some(text) = value else {
-            return Ok(None);
-        };
-        match kind {
-            "s" => {
-                let index = decimal(text.trim())?;
-                let item = self.shared.get(index)
-                    .ok_or_else(|| invalid("xlsx shared string index out of range"))?;
-                self.shared_bytes_left = self.shared_bytes_left.checked_sub(item.len())
-                    .ok_or_else(|| invalid("expanded xlsx shared strings exceed 64 MiB"))?;
-                Ok(Some(item.clone()))
-            }
-            "inlineStr" | "str" => Ok(Some(text)),
-            _ if text.is_empty() => Ok(None),
-            // Preserve the exact cached lexeme, including 64-bit integers.
-            _ => Ok(Some(text)),
-        }
+        Ok(value.filter(|text| !text.is_empty() || matches!(kind, "inlineStr" | "str" | "s")))
     }
 
     fn read_row(
@@ -995,14 +1531,14 @@ impl Values<'_> {
         width: Option<usize>,
     ) -> io::Result<(usize, Row)> {
         let mut number = tag.attr("r").map(decimal).transpose()?;
+        let out_of_range = |row| row <= previous || row > MAX_ROWS;
+        if previous == MAX_ROWS || number.is_some_and(out_of_range) {
+            return Err(invalid("invalid or non-increasing xlsx row number"));
+        }
         let mut next_column = 0;
         // An explicit NULL must still occupy its coordinate for duplicate checks.
         let mut slots: Vec<Option<Cell>> = Vec::new();
-        while let Some(cell) = xml.child()? {
-            if cell.name == "extLst" {
-                xml.skip()?;
-                continue;
-            }
+        while let Some(cell) = xml.child_before_extensions("row")? {
             if cell.name != "c" {
                 return Err(invalid("expected an xlsx cell"));
             }
@@ -1010,6 +1546,9 @@ impl Values<'_> {
                 let (column, row) = position(reference)?;
                 if *number.get_or_insert(row) != row {
                     return Err(invalid("xlsx cell reference disagrees with row"));
+                }
+                if out_of_range(row) {
+                    return Err(invalid("invalid or non-increasing xlsx row number"));
                 }
                 column
             } else {
@@ -1028,9 +1567,6 @@ impl Values<'_> {
             slots[column] = Some(self.read_cell(xml, cell.attr("t").unwrap_or("n"))?);
         }
         let number = number.unwrap_or(previous + 1);
-        if number <= previous || number > MAX_ROWS {
-            return Err(invalid("invalid or non-increasing xlsx row number"));
-        }
         let row = slots.into_iter().map(Option::flatten).collect();
         Ok((number, row))
     }
@@ -1044,9 +1580,9 @@ fn read_worksheet(bytes: &[u8], shared: &[String], sink: &mut ImportSink<'_>) ->
     let mut previous = 0;
     // Bound work from very wide sparse headers followed by tiny empty rows.
     let mut cells_left = MAX_DATA_CELLS;
-    while let Some(tag) = xml.child()? {
-        if matches!(tag.name, "row" | "c") {
-            return Err(invalid("xlsx row or cell outside sheetData"));
+    while let Some(tag) = xml.child_before_extensions("worksheet")? {
+        if matches!(tag.name, "row" | "c" | "f") {
+            return Err(invalid("xlsx row, cell or formula outside sheetData"));
         }
         if tag.name != "sheetData" {
             xml.skip()?;
@@ -1060,11 +1596,15 @@ fn read_worksheet(bytes: &[u8], shared: &[String], sink: &mut ImportSink<'_>) ->
             if tag.name != "row" {
                 return Err(invalid("expected an xlsx row"));
             }
-            let (number, mut row) = values.read_row(&mut xml, &tag, previous, width)?;
-            previous = number;
+            // Even a sparse or empty row will be padded to the header width.
+            // Reserve it before decoding cells or copying shared strings.
             if let Some(columns) = width {
                 cells_left = cells_left.checked_sub(columns)
                     .ok_or_else(|| invalid("xlsx exceeds 16,777,216 data cells"))?;
+            }
+            let (number, mut row) = values.read_row(&mut xml, &tag, previous, width)?;
+            previous = number;
+            if let Some(columns) = width {
                 row.resize(columns, None);
                 sink.push(row)?;
             } else {

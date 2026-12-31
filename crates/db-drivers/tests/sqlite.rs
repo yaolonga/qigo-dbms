@@ -26,6 +26,243 @@ fn query(sql: &str) -> Request {
     Request::Query { sql: sql.into() }
 }
 
+fn exec(p: &Profile, sql: &str) {
+    db_drivers::run(p, None, "main", query(sql)).unwrap();
+}
+
+fn browse(table: &Table) -> Request {
+    Request::Browse {
+        table: table.clone(),
+        page: 1,
+        size: 10,
+    }
+}
+
+fn update_name(table: &Table, id: &str, name: &str) -> Request {
+    Request::Update {
+        table: table.clone(),
+        edit: Edit {
+            column: "name".into(),
+            value: Some(name.into()),
+            keys: [("id".into(), id.into())].into(),
+        },
+    }
+}
+
+fn only_table(p: &Profile) -> Table {
+    let Response::Tables(mut tables) = db_drivers::run(p, None, "main", Request::Tables).unwrap()
+    else {
+        panic!("expected tables")
+    };
+    assert_eq!(tables.len(), 1);
+    let table = tables.pop().unwrap();
+    assert!(table.schema.is_empty());
+    table
+}
+
+fn describe(p: &Profile, table: &Table) -> Structure {
+    let request = Request::Describe {
+        table: table.clone(),
+    };
+    let Response::Structure(s) = db_drivers::run(p, None, "main", request).unwrap() else {
+        panic!("expected structure")
+    };
+    s
+}
+
+fn with_demo() -> (tempfile::TempDir, Profile) {
+    let (dir, p) = with_db();
+    exec(&p, "CREATE TABLE main.demo(id INTEGER PRIMARY KEY, name TEXT)");
+    exec(&p, "INSERT INTO main.demo VALUES (2, 'second'), (1, 'first')");
+    exec(&p, "CREATE UNIQUE INDEX main.ix_name ON demo(name)");
+    (dir, p)
+}
+
+fn shadowed_demo() -> (tempfile::TempDir, Profile, Table) {
+    let (dir, p) = with_demo();
+    exec(
+        &p,
+        "CREATE TEMP TABLE demo(id INTEGER PRIMARY KEY, name TEXT, extra TEXT)",
+    );
+    exec(&p, "INSERT INTO temp.demo VALUES (1, 'temporary', 'extra')");
+    exec(&p, "CREATE INDEX temp.ix_extra ON demo(extra)");
+    let table = only_table(&p);
+    assert_eq!(table.name, "demo");
+    assert!(!table.view);
+    (dir, p, table)
+}
+
+#[test]
+fn browse_counts_main_rows_despite_temp_table() {
+    let (_dir, p, table) = shadowed_demo();
+    let page = grid(db_drivers::run(&p, None, "main", browse(&table)).unwrap());
+    assert_eq!(page.columns, ["id", "name"]);
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0][1].as_deref(), Some("first"));
+    assert_eq!(page.rows[1][1].as_deref(), Some("second"));
+    assert_eq!(page.total, Some(2));
+    assert_eq!(page.structure.unwrap().columns.len(), 2);
+}
+
+#[test]
+fn describe_reads_main_columns_and_indexes_despite_temp_table() {
+    let (_dir, p, table) = shadowed_demo();
+    let s = describe(&p, &table);
+    let names: Vec<_> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "name"]);
+    assert_eq!(s.keys()[0].name, "id");
+    assert_eq!(s.indexes.len(), 1);
+    assert_eq!(s.indexes[0].name, "ix_name");
+    assert!(s.indexes[0].unique);
+    assert!(s.indexes[0].definition.contains("demo(name)"));
+}
+
+#[test]
+fn update_with_matching_temp_key_modifies_only_main() {
+    let (_dir, p, table) = shadowed_demo();
+    let run = |r| db_drivers::run(&p, None, "main", r).unwrap();
+    assert!(matches!(
+        run(update_name(&table, "1", "edited")),
+        Response::Updated
+    ));
+    let actual = grid(run(query(
+        "SELECT m.name, t.name FROM main.demo m JOIN temp.demo t USING(id)",
+    )));
+    assert_eq!(
+        actual.rows[0],
+        [Some("edited".into()), Some("temporary".into())]
+    );
+}
+
+#[test]
+fn update_requires_a_matching_main_key() {
+    let (_dir, p, table) = shadowed_demo();
+    let run = |r| db_drivers::run(&p, None, "main", r);
+    run(query("DELETE FROM main.demo WHERE id=1")).unwrap();
+    assert!(run(update_name(&table, "1", "wrong")).is_err());
+    run(update_name(&table, "2", "changed")).unwrap();
+    let names = grid(run(query("SELECT m.name, t.name FROM main.demo m, temp.demo t")).unwrap());
+    assert_eq!(
+        names.rows[0],
+        [Some("changed".into()), Some("temporary".into())]
+    );
+}
+
+#[test]
+fn quoted_main_table_without_a_shadow() {
+    let (_dir, p) = with_demo();
+    exec(&p, r#"ALTER TABLE demo RENAME TO "订单 ""A"" 明细""#);
+    let table = only_table(&p);
+    assert_eq!(table.name, r#"订单 "A" 明细"#);
+    assert_eq!(describe(&p, &table).indexes[0].name, "ix_name");
+    let run = |r| db_drivers::run(&p, None, "main", r).unwrap();
+    run(update_name(&table, "2", "changed"));
+    let page = grid(run(browse(&table)));
+    assert_eq!(page.total, Some(2));
+    assert_eq!(page.rows[1][1].as_deref(), Some("changed"));
+}
+
+#[test]
+fn explicit_schema_is_still_rejected() {
+    let (_dir, p, mut table) = shadowed_demo();
+    let run = |r| db_drivers::run(&p, None, "main", r);
+    for schema in ["temp", "main", "aux"] {
+        table.schema = schema.into();
+        assert!(run(Request::Describe { table: table.clone() }).is_err());
+        assert!(run(browse(&table)).is_err());
+        assert!(run(update_name(&table, "1", "wrong")).is_err());
+    }
+}
+
+#[test]
+fn missing_main_table_does_not_fall_back_to_a_shadow() {
+    let (_dir, p, table) = shadowed_demo();
+    let run = |r| db_drivers::run(&p, None, "main", r);
+    run(query("DROP TABLE main.demo")).unwrap();
+    assert!(matches!(run(Request::Tables).unwrap(), Response::Tables(t) if t.is_empty()));
+    let s = describe(&p, &table);
+    assert!(s.columns.is_empty() && s.indexes.is_empty());
+    assert!(run(browse(&table)).is_err());
+    assert!(run(update_name(&table, "1", "wrong")).is_err());
+    let data = grid(run(query("SELECT name FROM temp.demo")).unwrap());
+    assert_eq!(data.rows[0][0].as_deref(), Some("temporary"));
+}
+
+#[test]
+fn main_view_stays_read_only_under_a_shadowing_table() {
+    let (_dir, p, stale) = shadowed_demo();
+    let run = |r| db_drivers::run(&p, None, "main", r);
+    run(query("DROP TABLE main.demo")).unwrap();
+    run(query("CREATE VIEW main.demo AS SELECT 1 AS id, 'view' AS name WHERE 0")).unwrap();
+    let view = only_table(&p);
+    assert!(view.view);
+    let page = grid(run(browse(&view)).unwrap());
+    assert_eq!(page.total, Some(0));
+    assert!(page.rows.is_empty());
+    let s = page.structure.unwrap();
+    assert_eq!(s.columns.len(), 2);
+    assert!(s.keys().is_empty() && s.indexes.is_empty());
+    for table in [&view, &stale] {
+        assert!(run(update_name(table, "1", "wrong")).is_err());
+    }
+    let data = grid(run(query("SELECT name FROM temp.demo")).unwrap());
+    assert_eq!(data.rows[0][0].as_deref(), Some("temporary"));
+}
+
+#[test]
+fn main_table_before_during_and_after_a_shadowing_view() {
+    let (_dir, p) = with_demo();
+    let run = |r| db_drivers::run(&p, None, "", r).unwrap();
+    let table = only_table(&p);
+    let before = grid(run(browse(&table)));
+    assert_eq!(before.total, Some(2));
+    run(query("CREATE TEMP VIEW demo AS SELECT 'view' AS name"));
+    assert!(!only_table(&p).view);
+    let during = grid(run(browse(&table)));
+    assert_eq!(during.total, before.total);
+    assert_eq!(during.rows, before.rows);
+    assert_eq!(during.structure.unwrap().keys()[0].name, "id");
+    run(update_name(&table, "1", "O'Brien"));
+    // User SQL still follows SQLite's own name resolution.
+    let raw = grid(run(query("SELECT name FROM demo")));
+    assert_eq!(raw.rows[0][0].as_deref(), Some("view"));
+    run(query("DROP VIEW temp.demo"));
+    let after = grid(run(browse(&table)));
+    assert_eq!(after.total, before.total);
+    assert_eq!(after.rows[0][1].as_deref(), Some("O'Brien"));
+}
+
+#[test]
+fn same_named_explicit_and_automatic_indexes_use_main_definitions() {
+    let (_dir, p) = with_db();
+    exec(
+        &p,
+        "CREATE TABLE demo(id INTEGER PRIMARY KEY, name TEXT, UNIQUE(name, id))",
+    );
+    exec(&p, "CREATE UNIQUE INDEX main.same ON demo(name)");
+    exec(&p, "CREATE TEMP TABLE demo(extra TEXT UNIQUE)");
+    exec(&p, "CREATE INDEX temp.same ON demo(extra)");
+    let s = describe(&p, &only_table(&p));
+    assert_eq!(s.indexes.len(), 2);
+    let explicit = s.indexes.iter().find(|i| i.name == "same").unwrap();
+    assert!(explicit.unique);
+    assert!(explicit.definition.contains("demo(name)"));
+    let auto = s.indexes.iter().find(|i| i.name != "same").unwrap();
+    assert!(auto.unique);
+    assert_eq!(auto.definition, "name, id");
+}
+
+#[test]
+fn shadowing_pragma_names_does_not_break_metadata() {
+    let (_dir, p) = with_demo();
+    exec(&p, "CREATE TEMP TABLE pragma_table_xinfo(x)");
+    exec(&p, "CREATE TEMP TABLE pragma_index_list(x)");
+    exec(&p, "CREATE TEMP TABLE pragma_index_info(x)");
+    let s = describe(&p, &only_table(&p));
+    assert_eq!(s.columns.len(), 2);
+    assert_eq!(s.indexes[0].name, "ix_name");
+}
+
 #[test]
 fn browse_structure_update_and_null() {
     let (_dir, p) = with_db();

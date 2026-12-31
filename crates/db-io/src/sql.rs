@@ -1,7 +1,4 @@
-use crate::{
-    input::Input, invalid, json::valid_number, Cell, ExportOptions, Exporter, Importer, ImportSink,
-    Row,
-};
+use crate::{invalid, json::valid_number, Cell, ExportOptions, Exporter, Importer, ImportSink, Row};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, BufRead, ErrorKind, Write};
@@ -14,6 +11,7 @@ use std::io::{self, BufRead, ErrorKind, Write};
 /// the first tuple determines the width and names `column1`, `column2`, etc.
 /// Empty scripts yield no columns. Use an unlimited import to validate the
 /// entire script. Completed tuples are delivered before reading the next token.
+/// Register [Sql::with_import_limits] to bound columns and statement size.
 ///
 /// ```
 /// use db_io::{ExportOptions, Registry, Sql, SqlOptions};
@@ -74,7 +72,12 @@ impl<'a> SqlOptions<'a> {
 }
 
 fn config<'a>(options: &ExportOptions<'a>) -> io::Result<SqlOptions<'a>> {
-    options.sql.ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing SQL target"))
+    let sql = options.sql
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing SQL target"))?;
+    if !sql.types.is_empty() && sql.types.len() != options.columns.len() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "wrong SQL type count"));
+    }
+    Ok(sql)
 }
 
 struct Batched {
@@ -95,8 +98,35 @@ impl Sql {
         Ok(Batched { dialect: self, size })
     }
 
-    fn quote(self) -> char {
-        if self == Self::Mysql { '`' } else { '"' }
+    /// Restrict explicit or inferred columns and encoded bytes per INSERT.
+    /// Both limits are inclusive. Count from the first byte of INSERT through
+    /// the semicolon (or EOF), including comments and whitespace within it.
+    /// An initial BOM and comments or whitespace between statements are free.
+    /// Use an unrestricted row count to check the entire input. A later error
+    /// does not roll back tuples already delivered to the callback.
+    ///
+    /// ```
+    /// use db_io::{Registry, Sql};
+    /// let mut registry = Registry::empty();
+    /// registry.register_importer("sql", Sql::Standard.with_import_limits(2, 1024));
+    /// let mut data = &b"INSERT INTO t VALUES (1, NULL);"[..];
+    /// let report = registry.import("sql", &mut data, None, |_, row| {
+    ///     assert_eq!(row, [Some("1".into()), None]);
+    ///     Ok(())
+    /// })?;
+    /// assert_eq!(report.rows, 1);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn with_import_limits(
+        self,
+        max_columns: usize,
+        max_statement_bytes: usize,
+    ) -> impl Importer + Copy {
+        LimitedSql { dialect: self, max_columns, max_statement_bytes }
+    }
+
+    fn quote(self) -> u8 {
+        if self == Self::Mysql { b'`' } else { b'"' }
     }
 
     fn valid_columns(self, columns: &[String]) -> bool {
@@ -128,9 +158,6 @@ impl Exporter for Sql {
         {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid SQL identifiers"));
         }
-        if !sql.types.is_empty() && sql.types.len() != options.columns.len() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "wrong SQL type count"));
-        }
         Ok(())
     }
 
@@ -141,9 +168,7 @@ impl Exporter for Sql {
         row: &[Cell],
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        let mut statement = self.encode_row(options, row, true)?;
-        statement.push_str(";\n");
-        out.write_all(statement.as_bytes())
+        self.encode_row(options, row, true, b"", b";\n", out)
     }
 }
 
@@ -163,13 +188,12 @@ impl Exporter for Batched {
         out: &mut dyn Write,
     ) -> io::Result<()> {
         let first = index % self.size == 0;
-        let encoded = self.dialect.encode_row(options, row, first)?;
-        out.write_all(match (index, first) {
+        let prefix: &[u8] = match (index, first) {
             (0, _) => b"\n",
             (_, true) => b";\n",
             (_, false) => b",\n",
-        })?;
-        out.write_all(encoded.as_bytes())
+        };
+        self.dialect.encode_row(options, row, first, prefix, b"", out)
     }
 
     fn finish(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -183,126 +207,186 @@ impl Sql {
         options: &ExportOptions<'_>,
         row: &[Cell],
         first: bool,
-    ) -> io::Result<String> {
+        prefix: &[u8],
+        suffix: &[u8],
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let sql = config(options)?;
-        let mut statement = String::new();
-        if first {
-            statement.push_str("INSERT INTO ");
-            if !sql.schema.is_empty() {
-                quoted(&mut statement, sql.schema, self.quote());
-                statement.push('.');
+        if row.is_empty() || row.len() != options.columns.len() {
+            return Err(invalid("SQL row width differs from header"));
+        }
+        // Check every cell before emitting even the separator of a batch.
+        let column_type = |i| sql.types.get(i).copied().unwrap_or(SqlType::Text);
+        for (i, cell) in row.iter().enumerate() {
+            let Some(text) = cell else { continue };
+            match column_type(i) {
+                SqlType::Text if text.contains('\0') => return Err(invalid("NUL in SQL string")),
+                SqlType::Number if !valid_number(text.as_bytes()) => {
+                    return Err(invalid("invalid SQL number"));
+                }
+                SqlType::Boolean => {
+                    boolean_literal(text)?;
+                }
+                _ => {}
             }
-            quoted(&mut statement, sql.table, self.quote());
-            statement.push_str(" (");
+        }
+
+        let mut writer = RowWriter { out, pending: Vec::new(), dialect: self };
+        writer.put(prefix)?;
+        if first {
+            let quote = self.quote();
+            writer.put(b"INSERT INTO ")?;
+            if !sql.schema.is_empty() {
+                writer.quoted(sql.schema, quote)?;
+                writer.put(b".")?;
+            }
+            writer.quoted(sql.table, quote)?;
+            writer.put(b" (")?;
             for (i, column) in options.columns.iter().enumerate() {
                 if i > 0 {
-                    statement.push_str(", ");
+                    writer.put(b", ")?;
                 }
-                quoted(&mut statement, column, self.quote());
+                writer.quoted(column, quote)?;
             }
-            statement.push_str(") VALUES ");
+            writer.put(b") VALUES ")?;
         }
-        statement.push('(');
+        writer.put(b"(")?;
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
-                statement.push_str(", ");
+                writer.put(b", ")?;
             }
             let Some(text) = cell else {
-                statement.push_str("NULL");
+                writer.put(b"NULL")?;
                 continue;
             };
-            match sql.types.get(i).copied().unwrap_or(SqlType::Text) {
-                SqlType::Text => {
-                    if text.contains('\0') {
-                        return Err(invalid("NUL in SQL string"));
-                    }
-                    match self {
-                        Sql::Sqlite => sqlite_text(&mut statement, text),
-                        Sql::Mysql => escaped_text(&mut statement, text, self),
-                        Sql::Postgres if text.contains('\\') => {
-                            statement.push('E');
-                            escaped_text(&mut statement, text, self);
-                        }
-                        Sql::Standard | Sql::Postgres => quoted(&mut statement, text, '\''),
-                    }
-                }
-                SqlType::Number if valid_number(text.as_bytes()) => statement.push_str(text),
-                SqlType::Number => return Err(invalid("invalid SQL number")),
-                SqlType::Boolean => {
-                    let literal = match text.as_str() {
-                        "1" | "t" | "T" => "TRUE",
-                        "0" | "f" | "F" => "FALSE",
-                        _ if text.eq_ignore_ascii_case("true") => "TRUE",
-                        _ if text.eq_ignore_ascii_case("false") => "FALSE",
-                        _ => return Err(invalid("invalid SQL boolean")),
-                    };
-                    statement.push_str(literal);
-                }
+            match column_type(i) {
+                SqlType::Text => writer.quoted(text, b'\'')?,
+                SqlType::Number => writer.put(text.as_bytes())?,
+                SqlType::Boolean => writer.put(boolean_literal(text)?)?,
             }
         }
-        statement.push(')');
-        Ok(statement)
+        writer.put(b")")?;
+        writer.put(suffix)?;
+        writer.drain()
     }
 }
 
-fn escaped_text(out: &mut String, text: &str, dialect: Sql) {
-    out.push('\'');
-    for ch in text.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x1a' if dialect == Sql::Mysql => out.push_str("\\Z"),
-            _ => out.push(ch),
+fn boolean_literal(text: &str) -> io::Result<&'static [u8]> {
+    match text {
+        "1" | "t" | "T" => Ok(b"TRUE"),
+        "0" | "f" | "F" => Ok(b"FALSE"),
+        _ if text.eq_ignore_ascii_case("true") => Ok(b"TRUE"),
+        _ if text.eq_ignore_ascii_case("false") => Ok(b"FALSE"),
+        _ => Err(invalid("invalid SQL boolean")),
+    }
+}
+
+// Bound scratch space even when escaping greatly expands a single cell.
+// Only drain explicitly, never retry a failed write on drop or flush the caller.
+struct RowWriter<'a> {
+    out: &'a mut dyn Write,
+    pending: Vec<u8>,
+    dialect: Sql,
+}
+
+impl RowWriter<'_> {
+    fn drain(&mut self) -> io::Result<()> {
+        self.out.write_all(&self.pending)?;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn put(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        const CHUNK: usize = 8192;
+        if bytes.len() > CHUNK - self.pending.len() {
+            self.drain()?;
+            while bytes.len() >= CHUNK {
+                self.out.write_all(&bytes[..CHUNK])?;
+                bytes = &bytes[CHUNK..];
+            }
         }
+        self.pending.extend_from_slice(bytes);
+        Ok(())
     }
-    out.push('\'');
-}
 
-// The SQLite shell normalizes CRLF when it reads a script one line at a time.
-fn sqlite_text(out: &mut String, text: &str) {
-    let mut start = 0;
-    for (i, newline) in text.match_indices(['\r', '\n']) {
-        quoted(out, &text[start..i], '\'');
-        out.push_str(if newline == "\r" {
-            " || char(13) || "
-        } else {
-            " || char(10) || "
-        });
-        start = i + 1;
-    }
-    quoted(out, &text[start..], '\'');
-}
-
-fn quoted(out: &mut String, text: &str, delimiter: char) {
-    out.push(delimiter);
-    for ch in text.chars() {
-        if ch == delimiter {
-            out.push(ch);
+    fn quoted(&mut self, text: &str, quote: u8) -> io::Result<()> {
+        let string = quote == b'\'';
+        let pg_escape = string && self.dialect == Sql::Postgres && text.contains('\\');
+        let mysql = string && self.dialect == Sql::Mysql;
+        let sqlite = string && self.dialect == Sql::Sqlite;
+        let escapes = pg_escape || mysql;
+        if pg_escape {
+            self.put(b"E")?;
         }
-        out.push(ch);
+        self.put(&[quote])?;
+        let mut start = 0;
+        let bytes = text.as_bytes();
+        for (i, &byte) in bytes.iter().enumerate() {
+            let replacement: &[u8] = match byte {
+                b if b == quote => &[quote, quote],
+                b'\\' if escapes => b"\\\\",
+                b'\n' if escapes => b"\\n",
+                b'\r' if escapes => b"\\r",
+                b'\t' if escapes => b"\\t",
+                8 if escapes => b"\\b",
+                26 if mysql => b"\\Z",
+                // Line-oriented SQLite loaders may normalize raw CRLF.
+                b'\r' if sqlite => b"' || char(13) || '",
+                b'\n' if sqlite => b"' || char(10) || '",
+                _ => continue,
+            };
+            if start < i {
+                self.put(&bytes[start..i])?;
+            }
+            self.put(replacement)?;
+            start = i + 1;
+        }
+        self.put(&bytes[start..])?;
+        self.put(&[quote])
     }
-    out.push(delimiter);
 }
 
 impl Importer for Sql {
     fn import(&self, input: &mut dyn BufRead, sink: &mut ImportSink<'_>) -> io::Result<()> {
-        let input = Input::new(input).map_err(|err| match err.kind() {
-            ErrorKind::UnexpectedEof => invalid("truncated SQL UTF-8 prefix"),
-            _ => err,
-        })?;
-        Parser { input, dialect: *self }.script(sink)
+        self.with_import_limits(usize::MAX, usize::MAX).import(input, sink)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LimitedSql {
+    dialect: Sql,
+    max_columns: usize,
+    max_statement_bytes: usize,
+}
+
+impl Importer for LimitedSql {
+    fn import(&self, input: &mut dyn BufRead, sink: &mut ImportSink<'_>) -> io::Result<()> {
+        let mut parser = Parser {
+            input,
+            dialect: self.dialect,
+            max_columns: self.max_columns,
+            max_statement_bytes: self.max_statement_bytes,
+            remaining: usize::MAX,
+            offset: 0,
+        };
+        // The first token can only start with ASCII. Probe the optional BOM
+        // without mapping a reader's own UnexpectedEof to a syntax error.
+        if parser.eat(0xef)? && (!parser.eat(0xbb)? || !parser.eat(0xbf)?) {
+            return Err(parser.error("invalid SQL UTF-8 prefix"));
+        }
+        parser.script(sink)
     }
 }
 
 // Only INSERT INTO [schema.]table [(columns)] VALUES (literals), ... is data.
 // Keep the first header and the current tuple, never a list of statements.
 struct Parser<'a> {
-    input: Input<'a>,
+    input: &'a mut dyn BufRead,
     dialect: Sql,
+    max_columns: usize,
+    max_statement_bytes: usize,
+    remaining: usize,
+    offset: u64,
 }
 
 #[derive(PartialEq)]
@@ -313,8 +397,67 @@ struct Header {
 }
 
 impl Parser<'_> {
+    // One-based physical byte offsets include an optional BOM.
+    fn error(&self, message: &str) -> io::Error {
+        io::Error::new(ErrorKind::InvalidData, format!("{message} at byte {}", self.offset + 1))
+    }
+
+    fn peek(&mut self) -> io::Result<Option<u8>> {
+        Ok(self.input.fill_buf()?.first().copied())
+    }
+
+    fn consume(&mut self, count: usize) -> io::Result<()> {
+        self.remaining = self.remaining.checked_sub(count)
+            .ok_or_else(|| self.error("SQL statement byte limit exceeded"))?;
+        self.input.consume(count);
+        self.offset += count as u64;
+        Ok(())
+    }
+
+    fn next(&mut self) -> io::Result<Option<u8>> {
+        let byte = self.peek()?;
+        if byte.is_some() {
+            self.consume(1)?;
+        }
+        Ok(byte)
+    }
+
+    fn byte(&mut self) -> io::Result<u8> {
+        self.next()?.ok_or_else(|| self.error("unexpected end of SQL"))
+    }
+
+    fn eat(&mut self, byte: u8) -> io::Result<bool> {
+        if self.peek()? != Some(byte) {
+            return Ok(false);
+        }
+        self.consume(1)?;
+        Ok(true)
+    }
+
+    // Copy long runs directly from the current buffer. Neither lookahead nor
+    // allocation for the token should run past the statement's byte budget.
+    fn take_while(&mut self, bytes: &mut Vec<u8>, accept: impl Fn(u8) -> bool) -> io::Result<()> {
+        loop {
+            let buf = self.input.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(());
+            }
+            if self.remaining == 0 {
+                return Err(self.error("SQL statement byte limit exceeded"));
+            }
+            let buf = &buf[..buf.len().min(self.remaining)];
+            let count = buf.iter().position(|&b| !accept(b)).unwrap_or(buf.len());
+            let at_end = count == buf.len();
+            bytes.extend_from_slice(&buf[..count]);
+            self.consume(count)?;
+            if !at_end {
+                return Ok(());
+            }
+        }
+    }
+
     fn script(&mut self, sink: &mut ImportSink<'_>) -> io::Result<()> {
-        let Some(first) = self.next_token()? else {
+        let Some(first) = self.next_token(true)? else {
             return sink.set_columns(Vec::new());
         };
         let header = self.header(first)?;
@@ -341,10 +484,10 @@ impl Parser<'_> {
             if sink.is_full() {
                 break;
             }
-            match self.next_token()? {
+            match self.next_token(false)? {
                 Some(b',') => continue,
                 Some(b';') => {
-                    let Some(first) = self.next_token()? else { break };
+                    let Some(first) = self.next_token(true)? else { break };
                     if self.header(first)? != header {
                         return Err(invalid("SQL target or column list changed"));
                     }
@@ -373,6 +516,9 @@ impl Parser<'_> {
         let columns = if next == b'(' {
             let mut names = Vec::new();
             loop {
+                if names.len() == self.max_columns {
+                    return Err(self.error("SQL column limit exceeded"));
+                }
                 names.push(self.identifier()?);
                 match self.token()? {
                     b',' => continue,
@@ -391,7 +537,7 @@ impl Parser<'_> {
 
     fn identifier(&mut self) -> io::Result<String> {
         let first = self.token()?;
-        if first == self.dialect.quote() as u8 {
+        if first == self.dialect.quote() {
             let name = self.delimited(first, false)?;
             if !valid_name(&name) {
                 return Err(invalid("empty SQL identifier"));
@@ -399,9 +545,7 @@ impl Parser<'_> {
             return Ok(name);
         }
         let mut bytes = vec![first];
-        while self.input.peek()?.is_some_and(word_byte) {
-            bytes.push(self.input.byte()?);
-        }
+        self.take_while(&mut bytes, word_byte)?;
         let mut name = utf8(bytes)?;
         if !name.starts_with(|c: char| c == '_' || c.is_alphabetic())
             || !name.chars().all(|c| c == '_' || c == '$' || c.is_alphanumeric())
@@ -422,6 +566,9 @@ impl Parser<'_> {
         loop {
             if width == Some(row.len()) {
                 return Err(invalid("too many values in SQL row"));
+            }
+            if row.len() == self.max_columns {
+                return Err(self.error("SQL column limit exceeded"));
             }
             let first = self.token()?;
             let mut value = self.literal(first)?;
@@ -444,7 +591,7 @@ impl Parser<'_> {
     fn literal(&mut self, first: u8) -> io::Result<Cell> {
         match first {
             b'\'' => self.delimited(b'\'', self.dialect == Sql::Mysql).map(Some),
-            b'e' | b'E' if self.dialect == Sql::Postgres && self.input.eat(b'\'')? => {
+            b'e' | b'E' if self.dialect == Sql::Postgres && self.eat(b'\'')? => {
                 self.delimited(b'\'', true).map(Some)
             }
             b'n' | b'N' => {
@@ -466,23 +613,41 @@ impl Parser<'_> {
 
     fn number(&mut self, first: u8) -> io::Result<String> {
         let mut bytes = vec![first];
-        while let Some(byte) = self.input.peek()? {
-            match byte {
-                b'0'..=b'9' | b'.' | b'e' | b'E' => {}
-                b'+' | b'-' if matches!(bytes.last(), Some(b'e' | b'E')) => {}
-                _ => break,
+        let digit = |b: u8| b.is_ascii_digit();
+        // Scan at most one integer, fraction and exponent. Do not accumulate
+        // an unbounded run of malformed punctuation or leading zeroes.
+        if first == b'-' {
+            if !self.peek()?.is_some_and(digit) {
+                return Err(self.error("expected digit in SQL number"));
             }
-            bytes.push(self.input.byte()?);
+            bytes.push(self.byte()?);
+        }
+        if bytes.last() != Some(&b'0') {
+            self.take_while(&mut bytes, digit)?;
+        }
+        if self.eat(b'.')? {
+            if !self.peek()?.is_some_and(digit) {
+                return Err(self.error("expected digit after SQL decimal point"));
+            }
+            bytes.push(b'.');
+            self.take_while(&mut bytes, digit)?;
+        }
+        if matches!(self.peek()?, Some(b'e' | b'E')) {
+            bytes.push(self.byte()?);
+            if matches!(self.peek()?, Some(b'+' | b'-')) {
+                bytes.push(self.byte()?);
+            }
+            self.take_while(&mut bytes, digit)?;
         }
         if !valid_number(&bytes) {
-            return Err(invalid("invalid SQL number"));
+            return Err(self.error("invalid SQL number"));
         }
         utf8(bytes)
     }
 
-    // The only expression accepted is the exact form emitted by sqlite_text.
+    // The only expression accepted is the SQLite newline form emitted by RowWriter.
     fn sqlite_newline(&mut self, text: &mut String) -> io::Result<()> {
-        if !self.input.eat(b'|')? {
+        if !self.eat(b'|')? {
             return Err(invalid("expected SQLite concatenation"));
         }
         let first = self.token()?;
@@ -490,14 +655,14 @@ impl Parser<'_> {
         if self.token()? != b'(' || self.token()? != b'1' {
             return Err(invalid("expected SQLite newline"));
         }
-        text.push(match self.input.byte()? {
+        text.push(match self.byte()? {
             b'0' => '\n',
             b'3' => '\r',
             _ => return Err(invalid("expected SQLite newline")),
         });
         if self.token()? != b')'
             || self.token()? != b'|'
-            || !self.input.eat(b'|')?
+            || !self.eat(b'|')?
             || self.token()? != b'\''
         {
             return Err(invalid("incomplete SQLite newline concatenation"));
@@ -509,14 +674,15 @@ impl Parser<'_> {
     fn delimited(&mut self, quote: u8, escapes: bool) -> io::Result<String> {
         let mut bytes = Vec::new();
         loop {
-            let byte = self.input.next()?.ok_or_else(|| invalid("unterminated SQL quote"))?;
+            self.take_while(&mut bytes, |b| b != quote && b != 0 && (!escapes || b != b'\\'))?;
+            let byte = self.next()?.ok_or_else(|| self.error("unterminated SQL quote"))?;
             if byte == quote {
-                if !self.input.eat(quote)? {
+                if !self.eat(quote)? {
                     return utf8(bytes);
                 }
                 bytes.push(quote);
             } else if byte == b'\\' && escapes {
-                bytes.push(match self.input.byte()? {
+                bytes.push(match self.byte()? {
                     b @ (b'\\' | b'\'' | b'"') => b,
                     b'n' => b'\n',
                     b'r' => b'\r',
@@ -526,10 +692,8 @@ impl Parser<'_> {
                     b'f' if self.dialect == Sql::Postgres => 12,
                     _ => return Err(invalid("invalid or unsupported SQL escape")),
                 });
-            } else if byte == 0 {
-                return Err(invalid("NUL in SQL string or identifier"));
             } else {
-                bytes.push(byte);
+                return Err(invalid("NUL in SQL string or identifier"));
             }
         }
     }
@@ -540,37 +704,47 @@ impl Parser<'_> {
             return Err(error());
         }
         for byte in &word.as_bytes()[1..] {
-            if !self.input.byte()?.eq_ignore_ascii_case(byte) {
+            if !self.byte()?.eq_ignore_ascii_case(byte) {
                 return Err(error());
             }
         }
-        if self.input.peek()?.is_some_and(word_byte) {
+        if self.peek()?.is_some_and(word_byte) {
             return Err(error());
         }
         Ok(())
     }
 
     fn token(&mut self) -> io::Result<u8> {
-        self.next_token()?.ok_or_else(|| invalid("incomplete SQL INSERT"))
+        self.next_token(false)?.ok_or_else(|| self.error("incomplete SQL INSERT"))
     }
 
     // Consume only the first byte of the next token. A single '-' can also
     // start a number, including when the two bytes straddle buffer boundaries.
-    fn next_token(&mut self) -> io::Result<Option<u8>> {
-        while let Some(byte) = self.input.next()? {
+    fn next_token(&mut self, start_statement: bool) -> io::Result<Option<u8>> {
+        if start_statement {
+            self.remaining = usize::MAX;
+        }
+        while let Some(byte) = self.peek()? {
+            // Start charging before consuming even the first byte of INSERT.
+            if start_statement && byte.eq_ignore_ascii_case(&b'I') {
+                self.remaining = self.max_statement_bytes;
+            }
+            self.consume(1)?;
             match byte {
                 b if b.is_ascii_whitespace() => continue,
-                b'-' if self.input.eat(b'-')? => {
+                b'-' if self.eat(b'-')? => {
                     if self.dialect == Sql::Mysql
-                        && self.input.peek()?.is_some_and(|b| !b.is_ascii_whitespace())
+                        && !self.peek()?.is_some_and(|b| b.is_ascii_whitespace())
                     {
                         return Err(invalid("expected whitespace after MySQL --"));
                     }
                     self.comment(false)?;
                 }
                 b'#' if self.dialect == Sql::Mysql => self.comment(false)?,
-                b'/' if self.input.eat(b'*')? => {
-                    if self.input.peek()? == Some(b'!') {
+                b'/' if self.eat(b'*')? => {
+                    // MySQL /*! ... */ and MariaDB /*M! ... */ can contain SQL.
+                    self.eat(b'M')?;
+                    if self.peek()? == Some(b'!') {
                         return Err(invalid("executable SQL comments are unsupported"));
                     }
                     self.comment(true)?;
@@ -582,12 +756,12 @@ impl Parser<'_> {
     }
 
     fn comment(&mut self, block: bool) -> io::Result<()> {
-        while let Some(byte) = self.input.next()? {
+        while let Some(byte) = self.next()? {
             match byte {
                 0 => return Err(invalid("NUL in SQL comment")),
                 b'\n' | b'\r' if !block => return Ok(()),
-                b'*' if block && self.input.eat(b'/')? => return Ok(()),
-                b'/' if block && self.input.eat(b'*')? => {
+                b'*' if block && self.eat(b'/')? => return Ok(()),
+                b'/' if block && self.eat(b'*')? => {
                     return Err(invalid("nested SQL comments are unsupported"));
                 }
                 1..=127 => {}
@@ -601,14 +775,14 @@ impl Parser<'_> {
                     };
                     let mut ch = [byte; 4];
                     for next in &mut ch[1..len] {
-                        *next = self.input.byte()?;
+                        *next = self.byte()?;
                     }
                     std::str::from_utf8(&ch[..len]).map_err(|_| invalid("invalid SQL UTF-8"))?;
                 }
             }
         }
         if block {
-            return Err(invalid("unterminated SQL block comment"));
+            return Err(self.error("unterminated SQL block comment"));
         }
         Ok(())
     }

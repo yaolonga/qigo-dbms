@@ -4,6 +4,7 @@ mod pg;
 mod sqlite;
 
 use db_core::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -57,6 +58,16 @@ trait Session: Send {
     }
 }
 
+// SQLite's public table descriptor uses an empty schema. After describe
+// validates it, pin all generated SQL to main so temp cannot take precedence.
+fn sql_target(driver: Driver, table: &Table) -> Cow<'_, Table> {
+    let mut target = Cow::Borrowed(table);
+    if driver == Driver::Sqlite && table.schema.is_empty() {
+        target.to_mut().schema = "main".into();
+    }
+    target
+}
+
 fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Result<Response> {
     Ok(match request {
         Request::Databases => Response::Databases(session.databases()?),
@@ -70,10 +81,11 @@ fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Res
         }
         Request::Browse { table, page, size } => {
             let schema = session.describe(table)?;
-            let sql = driver.page_sql(table, &schema, *page, *size)?;
+            let target = sql_target(driver, table);
+            let sql = driver.page_sql(&target, &schema, *page, *size)?;
             let count = session.query(&format!(
                 "SELECT COUNT(*) FROM {}",
-                driver.qualified(table)
+                driver.qualified(&target)
             ))?;
             let mut grid = session.query(&sql)?;
             grid.total = Some(
@@ -90,7 +102,8 @@ fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Res
         }
         Request::Update { table, edit } => {
             let schema = session.describe(table)?;
-            let (sql, params) = driver.update_sql(table, &schema, edit)?;
+            let target = sql_target(driver, table);
+            let (sql, params) = driver.update_sql(&target, &schema, edit)?;
             session.update(&sql, params)?;
             Response::Updated
         }
@@ -372,6 +385,53 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn server_sql_targets_keep_native_quoting_and_parameters() {
+        let column = |name: &str, pk| Column {
+            name: name.into(),
+            data_type: "TEXT".into(),
+            nullable: false,
+            pk,
+            read_only: false,
+        };
+        let structure = Structure {
+            columns: vec![column("id", 1), column("name", 0)],
+            indexes: vec![],
+        };
+        let edit = Edit {
+            column: "name".into(),
+            value: Some("new".into()),
+            keys: [("id".into(), "1".into())].into(),
+        };
+        for (driver, schema, expected, update) in [
+            (
+                Driver::Mysql,
+                "",
+                "`order`",
+                "UPDATE `order` SET `name` = ? WHERE `id` = ?",
+            ),
+            (
+                Driver::Postgres,
+                "public",
+                r#""public"."order""#,
+                r#"UPDATE "public"."order" SET "name" = $1 WHERE "id" = $2"#,
+            ),
+        ] {
+            let table = Table {
+                schema: schema.into(),
+                name: "order".into(),
+                view: false,
+            };
+            let target = sql_target(driver, &table);
+            assert_eq!(driver.qualified(&target), expected);
+            let page = driver.page_sql(&target, &structure, 1, 10).unwrap();
+            assert!(page.starts_with(&format!("SELECT * FROM {expected} ORDER BY ")));
+            let (sql, params) = driver.update_sql(&target, &structure, &edit).unwrap();
+            assert_eq!(sql, update);
+            assert_eq!(params, [Some("new".into()), Some("1".into())]);
+        }
+    }
 
     struct FakeSession {
         id: usize,
