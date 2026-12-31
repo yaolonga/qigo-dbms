@@ -29,7 +29,16 @@ function quoteEnd(sql: string, start: number, escape: boolean) {
   return -1
 }
 
-function blockEnd(sql: string, start: number, nested: boolean) {
+// Return start for a non-comment and -1 for an unterminated block.
+function commentEnd(sql: string, start: number, driver: Driver | undefined) {
+  if (sql.startsWith('--', start) || (sql[start] === '#' && (!driver || driver === 'mysql'))) {
+    let end = start
+    while (end < sql.length && !/[\r\n]/.test(sql[end])) end++
+    return end
+  }
+  if (!sql.startsWith('/*', start)) return start
+
+  const nested = !driver || driver === 'postgres'
   let depth = 1
   for (let i = start + 2; i < sql.length; i++) {
     if (sql.startsWith('*/', i)) {
@@ -43,6 +52,21 @@ function blockEnd(sql: string, start: number, nested: boolean) {
   return -1
 }
 
+// Leave comments for the main scan. Check the next SQL token so "AS first
+// /* ... */ FROM" protects the label but "AS SELECT /* ... */ 1" keeps SELECT a keyword.
+function isAliasBoundary(sql: string, pos: number, driver: Driver | undefined) {
+  while (pos < sql.length) {
+    while (/\s/.test(sql[pos] ?? '')) pos++
+    const end = commentEnd(sql, pos, driver)
+    if (end < 0) return false
+    if (end === pos) break
+    pos = end
+  }
+  return /^(?:[,;)]|$|(?:from|where|group|having|window|order|limit|union|intersect|except)\b)/iu.test(
+    sql.slice(pos),
+  )
+}
+
 // Start at the beginning of the document, even for a selection. A selection
 // that cuts a quoted value or comment must never be parsed as standalone SQL.
 function protect(sql: string, driver: Driver | undefined, from: number, to: number) {
@@ -53,9 +77,7 @@ function protect(sql: string, driver: Driver | undefined, from: number, to: numb
       /(?<![\p{L}\p{N}_$])\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$/u.source,
       /(?:(?<![\p{L}\p{N}_$])(?:[enbx]|u&|_\w+))?['"`]|\[/u.source,
       /(?<![:\w$])(?:[:@$][\p{L}\p{N}_]+|\?\d+)/u.source,
-      // A keyword used as a result label (e.g. "AS first") determines the displayed column name.
-      /(?<![\p{L}\p{N}_$])as\s+([\p{L}_][\p{L}\p{N}_$]*)(?=\s*(?:[,;)]|$|(?:from|where|group|having|order|limit|union|intersect|except)\b))/u
-        .source,
+      /(?<![\p{L}\p{N}_$])as\s+(?=([\p{L}_][\p{L}\p{N}_$]*))/u.source,
     ].join('|'),
     'giu',
   )
@@ -68,17 +90,20 @@ function protect(sql: string, driver: Driver | undefined, from: number, to: numb
     const token = match[0]
     let end = tokens.lastIndex
     const alias = match[1]
-    const start = alias ? end - alias.length : match.index
+    const start = alias ? end : match.index
     if (start >= to) break
     const identifierQuote = driver === 'mysql' ? '`' : '"'
     let quote = alias ? identifierQuote : "'"
     let comment = false
-    if (token === '#' || token === '--') {
-      if (token === '#' && driver && driver !== 'mysql') continue
-      while (end < sql.length && !/[\r\n]/.test(sql[end])) end++
+    if (alias) {
+      end += alias.length
+      if (!isAliasBoundary(sql, end, driver)) continue
+    } else if (token === '#' || token === '--' || token === '/*') {
+      end = commentEnd(sql, start, driver)
+      if (end === start) continue
       comment = true
     } else if (token.startsWith('/*')) {
-      if (token === '/*') end = blockEnd(sql, start, !driver || driver === 'postgres')
+      // The token already spans the entire sql-formatter-disable region.
       comment = true
     } else if (token.startsWith('$') && token.endsWith('$')) {
       const close = sql.indexOf(token, end)

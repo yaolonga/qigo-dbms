@@ -4,11 +4,15 @@ import {
   ArrowUpZA,
   ChevronsDownUp,
   ChevronRight,
+  CircleAlert,
+  CircleHelp,
   Database,
   Ellipsis,
   Eye,
   Folder,
   FolderOpen,
+  History,
+  KeyRound,
   LoaderCircle,
   PanelLeftClose,
   Plus,
@@ -26,6 +30,13 @@ import {
   type KindFilter,
   type NameSort,
 } from './connectionSearch'
+import {
+  intersectSummary,
+  recentConnections,
+  summarizeConnections,
+  type ConnectionSummary,
+  type SummaryFilter,
+} from './connectionSummary'
 import {
   dbKey,
   drivers,
@@ -80,8 +91,74 @@ export function useCatalog() {
 }
 
 export type Catalog = ReturnType<typeof useCatalog>
+const lists = {
+  recent: { label: '最近使用', icon: History, hint: '按本窗口的选择顺序，最近的在前' },
+  incomplete: { label: '信息不全', icon: CircleAlert, hint: '检查连接名称、种类和必填项' },
+  missingPassword: { label: '未填密码', icon: KeyRound, hint: '仅包括明确未填密码的网络连接' },
+  unknownPassword: { label: '密码待确认', icon: CircleHelp, hint: '无法从连接列表判断是否未填密码' },
+}
+
+type SummaryProps = {
+  totals: ConnectionSummary
+  matches: ReturnType<typeof intersectSummary>
+  list?: SummaryFilter
+  setList: (list?: SummaryFilter) => void
+}
+
+function SummaryDetails({ totals, matches, list, setList }: SummaryProps) {
+  const kindTotals = connectionKinds
+    .filter((key) => totals.byKind[key])
+    .map((key) => kindLabels[key] + ' ' + totals.byKind[key])
+  if (totals.byKind.unknown) kindTotals.push('未知种类 ' + totals.byKind.unknown)
+  return (
+    <div
+      className="note"
+      style={{
+        maxHeight: '32vh',
+        overflow: 'auto',
+        overflowWrap: 'anywhere',
+        background: 'var(--base)',
+        borderRadius: 6,
+      }}
+    >
+      <p style={{ padding: '6px 10px' }}>
+        {kindTotals.length ? '全部连接 · ' + kindTotals.join(' · ') : '暂无连接'}
+      </p>
+      <div className="connection-head" style={{ padding: '0 10px' }}>
+        <span className="grow">筛选清单</span>匹配 / 全部
+      </div>
+      {(Object.keys(lists) as SummaryFilter[]).map((key) => {
+        const { label, icon: Icon, hint } = lists[key]
+        const total = totals[key].size
+        const active = list === key
+        if (!active && !total && key === 'unknownPassword') return null
+        const unavailable = key === 'missingPassword' && !total && totals.unknownPassword.size > 0
+        return (
+          <button
+            key={key}
+            className="tree-row"
+            aria-pressed={active}
+            disabled={!active && !total}
+            title={hint}
+            style={{ background: active ? 'var(--selected)' : undefined }}
+            onClick={() => setList(active ? undefined : key)}
+          >
+            <Icon />
+            <span className="grow">{label}</span>
+            <span className="note">{unavailable ? '未知' : matches[key].length + ' / ' + total}</span>
+          </button>
+        )
+      })}
+      {totals.unknownPassword.size > 0 && (
+        <p style={{ padding: '4px 10px 8px' }}>连接列表未提供密码状态，可点「···」重新填写。</p>
+      )}
+    </div>
+  )
+}
+
 type Props = {
   profiles: Profile[]
+  passwordStatus?: ReadonlyMap<string, boolean>
   catalog: Catalog
   focus: Scope | undefined
   select: (scope: Scope) => void
@@ -89,10 +166,23 @@ type Props = {
   collapse: () => void
   opening?: Target
 }
-export function Sidebar({ profiles, catalog, focus, select, edit, collapse, opening }: Props) {
+export function Sidebar({
+  profiles,
+  passwordStatus,
+  catalog,
+  focus,
+  select,
+  edit,
+  collapse,
+  opening,
+}: Props) {
   const [filter, setFilter] = useState('')
   const [kind, setKind] = useState<KindFilter>('all')
   const [sort, setSort] = useState<NameSort>('asc')
+  const [showSummary, setShowSummary] = useState(false)
+  const [list, setList] = useState<SummaryFilter>()
+  const [recent, setRecent] = useState(new Set<string>())
+  const previousSelection = useRef({ focus, empty: !profiles.length })
   const [open, setOpen] = useState<Set<string>>(new Set())
   const [closedMatches, setClosedMatches] = useState<Set<string>>(new Set())
   const { dbs, tables, errors, busy, load } = catalog
@@ -102,6 +192,23 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
     () => searchConnections(index, { keyword, kind }, { dbs, tables, errors }),
     [index, keyword, kind, dbs, tables, errors],
   )
+  const summary = useMemo(() => summarizeConnections(profiles, passwordStatus), [profiles, passwordStatus])
+  useEffect(() => {
+    // 启动和删除后自动选中的首项不算使用。点击同一连接时 focus 也会更新。
+    const previous = previousSelection.current
+    previousSelection.current = { focus, empty: !summary.total }
+    const automatic = previous.focus ? !summary.ids.has(previous.focus.id) : previous.empty
+    const selected = !automatic && previous.focus !== focus ? focus?.id : undefined
+    setRecent((ids) => recentConnections(summary.ids, ids, selected))
+    if (!summary.total) setList(undefined)
+  }, [summary, focus])
+  const totals = useMemo(() => ({ ...summary, recent }), [summary, recent])
+  const needsMatches = showSummary || !!list
+  const matches = useMemo(
+    () => (needsMatches ? intersectSummary(rows, totals) : undefined),
+    [needsMatches, rows, totals],
+  )
+  const visible = list && matches ? matches[list] : rows
 
   function search(value: string) {
     setFilter(value)
@@ -110,6 +217,7 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
   function clearFilters() {
     search('')
     setKind('all')
+    setList(undefined)
   }
   // 只临时展开命中的路径。收起搜索结果不会改变清除搜索后的树。
   function expandedFor(key: string, revealed: boolean, defaultOpen = false) {
@@ -226,12 +334,18 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
   }
   function connectionNode({ profile: p, databases }: (typeof rows)[number]) {
     const expanded = expandedFor(p.id, !!databases)
+    const issues = summary.incomplete.get(p.id)
+    const name = p.name?.trim() || '未命名连接'
     return (
       <div className="connection" key={p.id}>
         <div className="connection-head">
           <button
             className="tree-row root"
-            title={drivers[p.driver] + ' · ' + (p.driver === 'sqlite' ? p.database : p.host + ':' + p.port)}
+            title={
+              issues
+                ? '请检查' + issues.join('、')
+                : kindLabels[p.driver] + ' · ' + (p.driver === 'sqlite' ? p.database : p.host + ':' + p.port)
+            }
             aria-expanded={expanded}
             onClick={() => {
               toggle(p.id, !!databases)
@@ -240,14 +354,19 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
             }}
           >
             <ChevronRight className="arrow" />
-            <DriverIcon driver={p.driver} size={21} />
-            <span>{p.name}</span>
+            {Object.hasOwn(drivers, p.driver) ? <DriverIcon driver={p.driver} size={21} /> : <Database />}
+            <span>{name}</span>
             <i className={'dot ' + (errors[p.id] ? 'bad' : dbs[p.id] ? 'ok' : '')} />
           </button>
-          <button className="icon" aria-label={'管理 ' + p.name} onClick={() => edit(p)}>
+          <button className="icon" aria-label={'管理 ' + name} onClick={() => edit(p)}>
             <Ellipsis />
           </button>
         </div>
+        {issues && list === 'incomplete' && (
+          <div className="tree-hint" style={{ overflowWrap: 'anywhere' }}>
+            请检查{issues.join('、')}
+          </div>
+        )}
         {expanded && (
           <>
             {hint(p.id)}
@@ -261,8 +380,8 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
   }
   // 输入框先回显，延迟的关键词更新前复用上一次的树。
   const nodes = useMemo(
-    () => rows.map(connectionNode),
-    [rows, open, closedMatches, catalog, focus, select, edit],
+    () => visible.map(connectionNode),
+    [visible, summary, list, open, closedMatches, catalog, focus, select, edit],
   )
   return (
     <aside>
@@ -274,6 +393,7 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
           title="全部折叠"
           onClick={() => {
             search('')
+            setShowSummary(false)
             setOpen(new Set())
           }}
         >
@@ -319,18 +439,50 @@ export function Sidebar({ profiles, catalog, focus, select, edit, collapse, open
         </select>
         <button
           className="icon"
-          title={sort === 'asc' ? '名称升序，点击按名称降序' : '名称降序，点击按名称升序'}
+          disabled={list === 'recent'}
+          title={
+            list === 'recent'
+              ? lists.recent.hint
+              : sort === 'asc'
+                ? '名称升序，点击按名称降序'
+                : '名称降序，点击按名称升序'
+          }
           onClick={() => setSort(sort === 'asc' ? 'desc' : 'asc')}
         >
-          {sort === 'asc' ? <ArrowDownAZ /> : <ArrowUpZA />}
+          {list === 'recent' ? <History /> : sort === 'asc' ? <ArrowDownAZ /> : <ArrowUpZA />}
         </button>
+      </div>
+      <div style={{ margin: '0 9px 4px', minWidth: 0 }}>
+        <div className="connection-head">
+          <button
+            className="tree-row grow"
+            aria-expanded={showSummary}
+            style={{ padding: '0 6px', gap: 6 }}
+            title={`${list ? lists[list].label : '连接汇总'} · 显示 ${visible.length} 个，共 ${summary.total} 个`}
+            onClick={() => setShowSummary(!showSummary)}
+          >
+            <ChevronRight className="arrow" />
+            <span className="grow">{list ? lists[list].label : '连接汇总'}</span>
+            <span className="note">
+              {visible.length} / {summary.total}
+            </span>
+          </button>
+          {list && (
+            <button className="icon" aria-label="清除清单筛选" onClick={() => setList(undefined)}>
+              <X />
+            </button>
+          )}
+        </div>
+        {showSummary && matches && (
+          <SummaryDetails totals={totals} matches={matches} list={list} setList={setList} />
+        )}
       </div>
       <div className="tree" aria-busy={keyword !== filter}>
         {nodes.length ? (
           nodes
         ) : (
           <div className="empty">
-            {filter || kind !== 'all' ? (
+            {filter || kind !== 'all' || list ? (
               <div>
                 <p role="status">未找到匹配项</p>
                 <button onClick={clearFilters}>清除筛选</button>

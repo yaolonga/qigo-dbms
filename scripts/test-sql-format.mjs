@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { history, undo, undoDepth } from '@codemirror/commands'
 import { EditorSelection, EditorState } from '@codemirror/state'
+import initSqlJs from 'sql.js'
 import { formatSql, sqlFormatEdit } from '../src/sqlFormat.ts'
 
 // Check the second pass for every fixture, including incomplete input.
@@ -193,6 +194,60 @@ test('SQLite 的显式列别名与关键字同名时仍保留原大小写', () =
   )
 })
 
+for (const [kind, gap] of [
+  ['无注释', ' '],
+  ['有块注释', ' /* 保留 */ '],
+  ['有行注释', ' -- 保留\n'],
+]) {
+  test(`SQLite 别名与 FROM 之间${kind}时，first 与 "first" 的列名和值不变`, async () => {
+    const SQL = await initSqlJs()
+    const db = new SQL.Database()
+    try {
+      for (const alias of ['"first"', 'first']) {
+        const input = `select 1 as ${alias}${gap}from (select 1);`
+        const output = format(input, 'sqlite')
+        assert.deepEqual(db.exec(output), db.exec(input), input)
+        assert.equal(output, `SELECT\n  1 AS ${alias}${gap.trimEnd()}\nFROM\n  (\n    SELECT\n      1\n  );`)
+      }
+    } finally {
+      db.close()
+    }
+  })
+}
+
+test('别名紧邻连续注释时保留混合大小写、参数、行尾空白和下一行子句', () => {
+  const input = 'select :where as FiRsT/* a */,?1 as LaSt/* b */-- c  \r\nfrom t'
+  const expected = 'SELECT\n  :where AS FiRsT /* a */,\n  ?1 AS LaSt /* b */ -- c  \nFROM\n  t'
+  assert.equal(format(input), expected)
+  assert.equal(format(input, 'sqlite'), expected)
+  assert.equal(format('select 1 as fiRst -- 尾部  ', 'sqlite'), 'SELECT\n  1 AS fiRst -- 尾部  ')
+})
+
+test('SQLite 别名与 WINDOW 子句之间的注释不改变列名', () => {
+  assert.equal(
+    format('select 1 as fIrSt/* 保留 */ window w as ();', 'sqlite'),
+    'SELECT\n  1 AS fIrSt /* 保留 */\nWINDOW\n  w AS ();',
+  )
+})
+
+test('PostgreSQL 嵌套块注释和 MySQL # 行注释前的别名不参与关键字转换', () => {
+  assert.equal(
+    format('select $1::text as TrUe /* 外 /* 内 */ 层 */ from t', 'postgres'),
+    'SELECT\n  $1::text AS TrUe /* 外 /* 内 */ 层 */\nFROM\n  t',
+  )
+  assert.equal(
+    format('select ? as FaLsE # 保留  \nfrom t', 'mysql'),
+    'SELECT\n  ? AS FaLsE # 保留  \nFROM\n  t',
+  )
+})
+
+test('AS SELECT 后的注释不会让 SELECT 被当成别名', () => {
+  assert.equal(
+    format('create view v as select /* 保留 */ 1 as x;', 'sqlite'),
+    'CREATE VIEW v AS\nSELECT\n  /* 保留 */\n  1 AS x;',
+  )
+})
+
 test('行注释保留末尾空白，不吞掉下一行的语句', () => {
   const note = "-- select ' /* order by   "
   const tail = '-- limit 5 \t '
@@ -241,6 +296,7 @@ test('未闭合引号、异常转义、块注释和美元引号保持整个输�
     '[order',
     "'x\\'",
     '/* a',
+    '1 as first /* 未闭合',
     '$$x',
     '$tag$a$other$',
   ]) {
@@ -349,6 +405,19 @@ test('CodeMirror 保留选区首尾的分隔空白，行注释不会吞掉选区
   assert.equal(next.doc.toString(), 'select 1;\n  SELECT\n    2 -- note  \nselect 3;')
   const middle = applied(selectedState('select a', ' from t ', 'where n=1'))
   assert.equal(middle.doc.toString(), 'select a FROM\n  t where n=1')
+})
+
+test('CodeMirror 选区在别名后结束时保留大小写，切入别名或注释则不改动', () => {
+  const prefix = 'select 0;\n  '
+  const selected = 'select 1 as fIrSt'
+  const suffix = ' /* 保留 */ from t;'
+  const next = applied(selectedState(prefix, selected, suffix, true))
+  assert.equal(next.doc.toString(), prefix + 'SELECT\n    1 AS fIrSt' + suffix)
+  const sql = selected + suffix
+  for (const cut of [selected.length - 1, sql.indexOf('保留')]) {
+    const state = selectedState(prefix, sql.slice(0, cut), sql.slice(cut))
+    assert.equal(sqlFormatEdit(state, 'sqlite'), undefined)
+  }
 })
 
 test('CodeMirror 不将空白选区或纯注释选区回退为全文', () => {
