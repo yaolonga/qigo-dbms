@@ -1,4 +1,5 @@
-use crate::{sql::validate_identifier, Result, Table};
+use crate::{sql::validate_identifier, Column, Index, Result, Structure, Table};
+use serde::{Deserialize, Deserializer};
 
 /// Read-only catalog templates. Databases and tables take no arguments.
 /// Bind [Self::table_params] in order for both columns and indexes.
@@ -14,6 +15,8 @@ pub struct MetadataSql {
 
 impl MetadataSql {
     /// Values are bound verbatim, never interpolated as SQL or pre-quoted.
+    /// This checks syntax and scope. Use the dialect's `columns_query` or
+    /// `indexes_query` to enforce its identifier length and character limits.
     pub fn table_params<'a>(&self, table: &'a Table) -> Result<Vec<&'a str>> {
         validate_identifier(&table.name)?;
         if self.requires_schema {
@@ -119,3 +122,54 @@ pub(super) const DM: MetadataSql = MetadataSql {
           ON c.INDEX_OWNER = i.OWNER AND c.INDEX_NAME = i.INDEX_NAME
         WHERE i.TABLE_OWNER = ? AND i.TABLE_NAME = ? ORDER BY i.INDEX_NAME, c.COLUMN_POSITION",
 };
+
+// Serde's remote derives construct the public models in lib.rs directly.
+// Match their Serialize implementations and keep every field required, as
+// on Table. In particular an absent readOnly must never imply writability.
+
+/// Preserve the native type label and flags without inferring editability.
+impl<'de> Deserialize<'de> for Column {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "Column", rename = "Column", rename_all = "camelCase")]
+        struct ColumnDef {
+            name: String,
+            data_type: String,
+            nullable: bool,
+            pk: usize,
+            read_only: bool,
+        }
+
+        ColumnDef::deserialize(deserializer)
+    }
+}
+
+/// The definition is opaque catalog text and may be explicitly empty.
+impl<'de> Deserialize<'de> for Index {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "Index", rename = "Index")]
+        struct IndexDef {
+            name: String,
+            unique: bool,
+            definition: String,
+        }
+
+        IndexDef::deserialize(deserializer)
+    }
+}
+
+/// Both lists are required. Preserve empty lists, order and duplicate names.
+/// A decoded snapshot cannot replace fresh driver metadata for edits.
+impl<'de> Deserialize<'de> for Structure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "Structure", rename = "Structure")]
+        struct StructureDef {
+            columns: Vec<Column>,
+            indexes: Vec<Index>,
+        }
+
+        StructureDef::deserialize(deserializer)
+    }
+}

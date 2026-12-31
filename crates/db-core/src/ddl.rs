@@ -1,7 +1,7 @@
-//! Typed CREATE TABLE input. Native Column::data_type and Index::definition
-//! describe a source database and are never interpolated into a new table.
+//! Typed CREATE TABLE and CREATE INDEX input. Native [crate::Column::data_type]
+//! and [crate::Index::definition] are never interpolated into generated SQL.
 use crate::{sql, Dialect, Protocol, Result, Table};
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 /// Logical types accepted by the DDL generator. Lengths and precision are
 /// checked even on SQLite, which does not enforce declared widths.
@@ -63,6 +63,8 @@ impl dyn Dialect + '_ {
     /// Generate one CREATE TABLE statement without executing it. Pass each
     /// identifier unquoted and the optional schema separately, as for [Dialect::qualified].
     /// Column order follows the slice. Key order follows [DdlColumn::pk].
+    /// For additional UNIQUE constraints use
+    /// [`create_table_sql_with_unique_keys`](Dialect#method.create_table_sql_with_unique_keys).
     ///
     /// ```
     /// use db_core::{DatabaseKind, DdlColumn, DdlDefault, DdlType, Table};
@@ -81,6 +83,68 @@ impl dyn Dialect + '_ {
     /// # Ok::<(), String>(())
     /// ```
     pub fn create_table_sql(&self, table: &Table, columns: &[DdlColumn]) -> Result<String> {
+        self.create_table_sql_with_unique_keys(table, columns, &[])
+    }
+
+    /// Generate a table with one UNIQUE constraint per nonempty list of column names.
+    /// Names are unquoted and must resolve to declared columns. Both the order of
+    /// constraints and the order within each key are preserved. UNIQUE alone does
+    /// not imply NOT NULL. Repeated columns or identical ordered keys are errors.
+    ///
+    /// ```
+    /// use db_core::{DatabaseKind, DdlColumn, DdlType, Table};
+    ///
+    /// let table = Table { schema: String::new(), name: "商品".into(), view: false };
+    /// let columns = [
+    ///     DdlColumn::new("code", DdlType::VarChar(12)),
+    ///     DdlColumn::new("group", DdlType::Integer),
+    /// ];
+    /// let sql = DatabaseKind::KingbaseEs.dialect().create_table_sql_with_unique_keys(
+    ///     &table, &columns, &[&["group", "code"]],
+    /// )?;
+    /// assert_eq!(sql, concat!(
+    ///     r#"CREATE TABLE "商品" ("code" VARCHAR(12), "group" INTEGER, "#,
+    ///     r#"UNIQUE ("group", "code"))"#
+    /// ));
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn create_table_sql_with_unique_keys(
+        &self,
+        table: &Table,
+        columns: &[DdlColumn],
+        unique_keys: &[&[&str]],
+    ) -> Result<String> {
+        self.create_table_sql_with_indexes(table, columns, unique_keys, &[])
+            .map(|(sql, _)| sql)
+    }
+
+    /// Return the CREATE TABLE and a separate list of ordinary CREATE INDEX
+    /// statements in input order, without trailing semicolons. Each index is
+    /// (unquoted name, ordered column names). An error discards the whole batch.
+    /// An ordered column list may appear only once across all keys and indexes.
+    ///
+    /// ```
+    /// use db_core::{DatabaseKind, DdlColumn, DdlType, Table};
+    ///
+    /// let table = Table { schema: "main".into(), name: "商品".into(), view: false };
+    /// let columns = [
+    ///     DdlColumn::new("code", DdlType::Char(8)),
+    ///     DdlColumn::new("group", DdlType::Integer),
+    /// ];
+    /// let (create, indexes) = DatabaseKind::Sqlite.dialect().create_table_sql_with_indexes(
+    ///     &table, &columns, &[&["code"]], &[("分组", &["group", "code"])],
+    /// )?;
+    /// assert!(create.ends_with(r#"UNIQUE ("code"))"#));
+    /// assert_eq!(indexes, [r#"CREATE INDEX "main"."分组" ON "商品" ("group", "code")"#]);
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn create_table_sql_with_indexes(
+        &self,
+        table: &Table,
+        columns: &[DdlColumn],
+        unique_keys: &[&[&str]],
+        indexes: &[(&str, &[&str])],
+    ) -> Result<(String, Vec<String>)> {
         if table.view {
             return Err("不能用视图定义创建表".into());
         }
@@ -88,36 +152,28 @@ impl dyn Dialect + '_ {
             return Err("建表至少需要一列".into());
         }
         let protocol = self.protocol();
-        check_name(protocol, &table.name).map_err(|e| format!("表名无效，{e}"))?;
-        check_name(protocol, &table.schema).map_err(|e| format!("模式名无效，{e}"))?;
         let target = self.qualified(table).map_err(|e| format!("表名或模式名无效，{e}"))?;
-        if protocol == Protocol::Sqlite && table.name.to_ascii_lowercase().starts_with("sqlite_") {
+        if protocol == Protocol::Sqlite && sqlite_reserved(&table.name) {
             return Err("SQLite 表名不能使用保留前缀 sqlite_".into());
         }
 
         // Size by the number of keys, never by a caller-supplied position.
         let key_count = columns.iter().filter(|c| c.pk != 0).count();
-        let mut keys = vec![String::new(); key_count];
-        let mut names = HashSet::new();
+        let mut primary_key = vec![String::new(); key_count];
+        let mut names = HashMap::new();
         let mut definitions = Vec::with_capacity(columns.len());
         let mut has_auto = false;
         for (i, column) in columns.iter().enumerate() {
-            let name = check_name(protocol, &column.name)
-                .and_then(|()| self.quote_identifier(&column.name))
+            let name = quote_column(self, &column.name)
                 .map_err(|error| format!("第 {} 列名称无效，{error}", i + 1))?;
-            let normalized = match protocol {
-                Protocol::Mysql => column.name.to_lowercase(),
-                Protocol::Sqlite => column.name.to_ascii_lowercase(),
-                Protocol::Postgres | Protocol::Dm => column.name.clone(),
-            };
-            if !names.insert(normalized) {
+            let Entry::Vacant(entry) = names.entry(normalized_name(protocol, &column.name)) else {
                 return Err(format!("第 {} 列名称重复", i + 1));
-            }
+            };
             if column.pk != 0 {
-                if column.pk > key_count || !keys[column.pk - 1].is_empty() {
+                if column.pk > key_count || !primary_key[column.pk - 1].is_empty() {
                     return Err("主键序号必须从 1 开始连续且不重复".into());
                 }
-                keys[column.pk - 1] = name.clone();
+                primary_key[column.pk - 1] = name.clone();
             }
             if column.auto_increment && has_auto {
                 return Err("每张表只支持一个自增列".into());
@@ -127,29 +183,135 @@ impl dyn Dialect + '_ {
                 .definition(protocol, key_count)
                 .map_err(|error| format!("第 {} 列无效，{error}", i + 1))?;
             definitions.push(format!("{name} {definition}"));
+            entry.insert((name, column.data_type));
         }
         // SQLite requires AUTOINCREMENT on the inline INTEGER PRIMARY KEY.
-        if !keys.is_empty() && !(protocol == Protocol::Sqlite && has_auto) {
-            definitions.push(format!("PRIMARY KEY ({})", keys.join(", ")));
+        if !primary_key.is_empty() && !(protocol == Protocol::Sqlite && has_auto) {
+            definitions.push(format!("PRIMARY KEY ({})", primary_key.join(", ")));
         }
-        Ok(format!("CREATE TABLE {target} ({})", definitions.join(", ")))
+        let mut seen = HashSet::new();
+        let mut key_list = |key: &[&str]| -> Result<String> {
+            let members = key_columns(self, &names, key)?;
+            let list = members.join(", ");
+            if members == primary_key || !seen.insert(members) {
+                return Err("与已有键或索引重复".into());
+            }
+            Ok(list)
+        };
+        for (i, key) in unique_keys.iter().enumerate() {
+            let list = key_list(key)
+                .map_err(|error| format!("第 {} 个唯一键无效，{error}", i + 1))?;
+            definitions.push(format!("UNIQUE ({list})"));
+        }
+        let statements = self.index_statements(table, &target, indexes, key_list)?;
+        let create = format!("CREATE TABLE {target} ({})", definitions.join(", "));
+        Ok((create, statements))
+    }
+
+    fn index_statements(
+        &self,
+        table: &Table,
+        target: &str,
+        indexes: &[(&str, &[&str])],
+        mut key_list: impl FnMut(&[&str]) -> Result<String>,
+    ) -> Result<Vec<String>> {
+        if indexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        // SQLite qualifies only the index. DM can qualify both names.
+        // PostgreSQL and MySQL put the index in the table's schema.
+        let protocol = self.protocol();
+        let prefix = if !table.schema.is_empty()
+            && matches!(protocol, Protocol::Sqlite | Protocol::Dm)
+        {
+            format!("{}.", self.quote_identifier(&table.schema)?)
+        } else {
+            String::new()
+        };
+        let target = if protocol == Protocol::Sqlite && !table.schema.is_empty() {
+            self.quote_identifier(&table.name)?
+        } else {
+            target.to_owned()
+        };
+        let mut index_names = HashSet::new();
+        let mut statements = Vec::with_capacity(indexes.len());
+        for (i, &(name, key)) in indexes.iter().enumerate() {
+            let quoted = self
+                .quote_identifier(name)
+                .map_err(|error| format!("第 {} 个索引名称无效，{error}", i + 1))?;
+            if protocol == Protocol::Sqlite && sqlite_reserved(name) {
+                return Err(format!("第 {} 个索引不能使用保留前缀 sqlite_", i + 1));
+            }
+            if protocol == Protocol::Mysql && name.eq_ignore_ascii_case("PRIMARY") {
+                return Err(format!("第 {} 个索引不能使用保留名 PRIMARY", i + 1));
+            }
+            if (protocol == Protocol::Postgres && name == table.name)
+                || (protocol == Protocol::Sqlite && name.eq_ignore_ascii_case(&table.name))
+            {
+                return Err(format!("第 {} 个索引与表同名", i + 1));
+            }
+            if !index_names.insert(normalized_name(protocol, name)) {
+                return Err(format!("第 {} 个索引名称重复", i + 1));
+            }
+            let list = key_list(key)
+                .map_err(|error| format!("第 {} 个索引无效，{error}", i + 1))?;
+            statements.push(format!("CREATE INDEX {prefix}{quoted} ON {target} ({list})"));
+        }
+        Ok(statements)
     }
 }
 
-// Supplement Dialect's single-component checks, particularly to avoid
-// PostgreSQL silently truncating different names to the same identifier.
-fn check_name(protocol: Protocol, name: &str) -> Result<()> {
-    match protocol {
-        Protocol::Postgres if name.len() > 63 => Err("标识符不能超过 63 字节".into()),
-        Protocol::Dm if name.len() > 128 => Err("标识符不能超过 128 字节".into()),
-        Protocol::Mysql if name.chars().count() > 64 || name.ends_with(' ') => {
-            Err("标识符不能超过 64 个字符或以空格结尾".into())
-        }
-        Protocol::Mysql if name.chars().any(|c| c > '\u{ffff}') => {
-            Err("标识符只能使用 Unicode 基本多文种平面内的字符".into())
-        }
-        _ => Ok(()),
+fn sqlite_reserved(name: &str) -> bool {
+    const PREFIX: &str = "sqlite_";
+    name.get(..PREFIX.len()).is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+}
+
+fn quote_column(dialect: &dyn Dialect, name: &str) -> Result<String> {
+    // Quoting preserves case, but cannot hide an existing PG system column.
+    if dialect.protocol() == Protocol::Postgres
+        && matches!(name, "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax")
+    {
+        return Err("标识符与 PostgreSQL 系统列冲突".into());
     }
+    dialect.quote_identifier(name)
+}
+
+// Use the same comparison for duplicate declarations and key references.
+fn normalized_name(protocol: Protocol, name: &str) -> String {
+    match protocol {
+        Protocol::Mysql => name.to_lowercase(),
+        Protocol::Sqlite => name.to_ascii_lowercase(),
+        Protocol::Postgres | Protocol::Dm => name.to_owned(),
+    }
+}
+
+fn key_columns<'a>(
+    dialect: &dyn Dialect,
+    names: &'a HashMap<String, (String, DdlType)>,
+    key: &[&str],
+) -> Result<Vec<&'a str>> {
+    if key.is_empty() {
+        return Err("至少需要一列".into());
+    }
+    let protocol = dialect.protocol();
+    let mut seen = HashSet::new();
+    let mut members = Vec::new();
+    for (i, name) in key.iter().enumerate() {
+        quote_column(dialect, name)
+            .map_err(|error| format!("第 {} 列名称无效，{error}", i + 1))?;
+        // Emit only the validated declaration, never a caller's key fragment.
+        let (quoted, ty) = names
+            .get(&normalized_name(protocol, name))
+            .ok_or_else(|| format!("第 {} 列未声明", i + 1))?;
+        if !seen.insert(quoted) {
+            return Err(format!("第 {} 列重复", i + 1));
+        }
+        if !ty.supports_key(protocol) {
+            return Err(format!("第 {} 列不能直接使用大文本或二进制类型", i + 1));
+        }
+        members.push(quoted.as_str());
+    }
+    Ok(members)
 }
 
 impl DdlColumn {
@@ -177,10 +339,7 @@ impl DdlColumn {
                 Protocol::Dm => Err("暂不支持达梦自增列".into()),
             };
         }
-        if self.pk != 0
-            && matches!(protocol, Protocol::Mysql | Protocol::Dm)
-            && matches!(self.data_type, DdlType::Text | DdlType::Binary)
-        {
+        if self.pk != 0 && !self.data_type.supports_key(protocol) {
             return Err("该方言不支持直接用大文本或二进制列作为主键".into());
         }
         // Only the exact spelling INTEGER aliases SQLite's rowid. Do not
@@ -205,6 +364,60 @@ impl DdlColumn {
 }
 
 impl DdlType {
+    /// Opt in to a conservative mapping of common catalog type names. Unknown
+    /// types, unsupported modifiers and malformed arguments become [Self::Text].
+    /// Explicit widths and precision still have to pass target DDL validation.
+    /// This does not infer column attributes such as auto-increment or defaults.
+    ///
+    /// ```
+    /// use db_core::DdlType;
+    /// assert_eq!(DdlType::from_native_or_text("VARCHAR2(40)"), DdlType::VarChar(40));
+    /// assert_eq!(DdlType::from_native_or_text("custom_array[]"), DdlType::Text);
+    /// ```
+    pub fn from_native_or_text(native: &str) -> Self {
+        Self::map_native(native.trim()).unwrap_or(Self::Text)
+    }
+
+    fn map_native(native: &str) -> Option<Self> {
+        let (name, args) = match native.split_once('(') {
+            Some((name, rest)) => (name.trim_end(), Some(rest.strip_suffix(')')?)),
+            None => (native, None),
+        };
+        let number = |value: &str| {
+            let value = value.trim();
+            if value.bytes().all(|b| b.is_ascii_digit()) {
+                value.parse::<u32>().ok()
+            } else {
+                None
+            }
+        };
+        Some(match (name.to_ascii_uppercase().as_str(), args) {
+            ("INT" | "INTEGER" | "INT4", None) => Self::Integer,
+            ("BIGINT" | "INT8", None) => Self::BigInt,
+            ("CHAR" | "CHARACTER", Some(n)) => Self::Char(number(n)?),
+            ("VARCHAR" | "VARCHAR2" | "CHARACTER VARYING", Some(n)) => Self::VarChar(number(n)?),
+            ("DECIMAL" | "NUMERIC" | "NUMBER", Some(args)) => {
+                let (p, s) = args.split_once(',').unwrap_or((args, "0"));
+                Self::Decimal {
+                    precision: number(p)?,
+                    scale: number(s)?,
+                }
+            }
+            ("DATE", None) => Self::Date,
+            ("TIME" | "TIME WITHOUT TIME ZONE", None) => Self::Time,
+            ("DATETIME" | "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE", None) => Self::DateTime,
+            ("BOOL" | "BOOLEAN", None) => Self::Boolean,
+            ("BLOB" | "BYTEA", None) => Self::Binary,
+            ("TEXT" | "CLOB", None) => Self::Text,
+            _ => return None,
+        })
+    }
+
+    fn supports_key(self, protocol: Protocol) -> bool {
+        !matches!(protocol, Protocol::Mysql | Protocol::Dm)
+            || !matches!(self, DdlType::Text | DdlType::Binary)
+    }
+
     fn sql(self, protocol: Protocol) -> Result<String> {
         use DdlType::*;
         use Protocol::*;
@@ -314,24 +527,21 @@ fn string_literal(value: &str, protocol: Protocol) -> Result<String> {
     if value.contains('\0') {
         return Err("文本默认值不能包含 NUL".into());
     }
-    if value.contains('\\') {
-        match protocol {
-            // Keep backslashes literal with or without NO_BACKSLASH_ESCAPES.
-            Protocol::Mysql => {
-                use std::fmt::Write;
-                let mut literal = String::from("X'");
-                for byte in value.bytes() {
-                    write!(literal, "{byte:02X}").expect("writing to a String cannot fail");
-                }
-                literal.push('\'');
-                return Ok(literal);
+    match protocol {
+        // Avoid SQL mode dependent escapes and the Windows client EOF marker.
+        Protocol::Mysql if value.contains(['\\', '\x1a']) => {
+            use std::fmt::Write;
+            let mut literal = String::from("X'");
+            for byte in value.bytes() {
+                write!(literal, "{byte:02X}").expect("writing to a String cannot fail");
             }
-            // Explicit escape strings also work with standard_conforming_strings off.
-            Protocol::Postgres => {
-                return Ok(format!("E{}", sql::quote('\'', &value.replace('\\', "\\\\"))));
-            }
-            Protocol::Sqlite | Protocol::Dm => {}
+            literal.push('\'');
+            Ok(literal)
         }
+        // Explicit escape strings also work with standard_conforming_strings off.
+        Protocol::Postgres if value.contains('\\') => {
+            Ok(format!("E{}", sql::quote('\'', &value.replace('\\', "\\\\"))))
+        }
+        _ => Ok(sql::quote('\'', value)),
     }
-    Ok(sql::quote('\'', value))
 }

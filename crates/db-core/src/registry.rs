@@ -1,9 +1,17 @@
-use crate::{Profile, Result};
-use std::{collections::HashMap, fs, path::PathBuf};
+use crate::{Driver, Profile, Result};
+use serde::{de::IgnoredAny, Deserialize};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+};
 
 /// Extension point for an OS keychain. No secret is part of the profile JSON.
 pub trait SecretStore {
     fn get(&self, id: &str) -> Result<Option<String>>;
+    /// Replace or clear one password. On error, leave the old value intact.
     fn set(&mut self, id: &str, password: Option<String>) -> Result<()>;
 }
 
@@ -24,28 +32,153 @@ impl SecretStore for SessionSecrets {
     }
 }
 
+const NETWORK_PORT_ERROR: &str = "网络连接端口必须是 1 到 65535 之间的整数";
+
+// Decode named fields directly so duplicate keys cannot silently overwrite each
+// other. Check driver and port separately to report the field without its value.
+#[derive(Deserialize)]
+struct StoredProfile {
+    id: String,
+    name: String,
+    #[serde(default)]
+    driver: Value,
+    host: String,
+    #[serde(default)]
+    port: Value,
+    user: String,
+    database: String,
+    tls: bool,
+    #[serde(flatten)]
+    extra: HashMap<String, IgnoredAny>,
+}
+
+impl StoredProfile {
+    fn into_profile(self) -> Result<Profile> {
+        if self
+            .extra
+            .keys()
+            .any(|key| key.trim().eq_ignore_ascii_case("password"))
+        {
+            return Err("连接文件格式错误，不能存储密码字段".into());
+        }
+        let driver = match self.driver {
+            Value::String(_) => serde_json::from_value(self.driver).ok(),
+            _ => None,
+        }
+        .ok_or("未知连接驱动，仅支持 mysql、postgres 和 sqlite")?;
+        let port = self
+            .port
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or(match driver {
+                Driver::Sqlite => "SQLite 端口字段必须是 0 到 65535 之间的整数",
+                _ => NETWORK_PORT_ERROR,
+            })?;
+        let profile = Profile {
+            id: self.id,
+            name: self.name,
+            driver,
+            host: self.host,
+            port,
+            user: self.user,
+            database: self.database,
+            tls: self.tls,
+        };
+        validate_profile(&profile)?;
+        Ok(profile)
+    }
+}
+
+fn validate_profile(profile: &Profile) -> Result<()> {
+    if profile.driver != Driver::Sqlite && profile.port == 0 {
+        return Err(NETWORK_PORT_ERROR.into());
+    }
+    profile.validate()?;
+    if profile.driver != Driver::Sqlite && !is_single_host(&profile.host) {
+        return Err("主机仅填写单个地址，端口请单独填写".into());
+    }
+    Ok(())
+}
+
+// Profile::validate already rejects empty hosts, '/' and '@'. Reject pasted
+// connection strings without resolving names or rewriting the endpoint.
+fn is_single_host(host: &str) -> bool {
+    if host.contains(['\\', '?', '#', ',', ';', '='])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if !host.contains([':', '[', ']']) {
+        // Keep absolute names (one trailing dot) and local aliases. Only
+        // interpret four purely decimal labels as an IPv4 address.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.contains('%') || name.split('.').any(str::is_empty) {
+            return false;
+        }
+        let dotted_quad = name.split('.').count() == 4
+            && name.bytes().all(|b| b == b'.' || b.is_ascii_digit());
+        return !dotted_quad || name.parse::<Ipv4Addr>().is_ok();
+    }
+    // Colons belong to an IPv6 literal, never a separate port.
+    let address = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let address = match address.split_once('%') {
+        Some((ip, zone)) if !zone.is_empty() && !zone.contains(['%', ':', '[', ']']) => ip,
+        Some(_) => return false,
+        None => address,
+    };
+    address.parse::<Ipv6Addr>().is_ok()
+}
+
+fn decode_profiles(data: &[u8]) -> Result<Vec<Profile>> {
+    let entries: Vec<StoredProfile> = serde_json::from_slice(data).map_err(|e| {
+        // Serde errors can include arbitrary input, including misplaced secrets.
+        format!("连接文件格式错误（第 {} 行，第 {} 列）", e.line(), e.column())
+    })?;
+    let profiles = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            entry
+                .into_profile()
+                .map_err(|e| format!("第 {} 个连接：{e}", index + 1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut ids = HashSet::with_capacity(profiles.len());
+    for (index, profile) in profiles.iter().enumerate() {
+        if !ids.insert(&profile.id) {
+            return Err(format!("第 {} 个连接的 ID 重复", index + 1));
+        }
+    }
+    Ok(profiles)
+}
+
+/// IDs are unique and case-sensitive. Display names may repeat.
+/// Share one instance behind a mutex for concurrent edits to the same file.
+/// Hosts managing MCP grants must revoke them on edits (including password
+/// changes) and deletions. Passwords are invisible to profile comparisons.
 pub struct Registry<S = SessionSecrets> {
     path: PathBuf,
     profiles: Vec<Profile>,
     secrets: S,
+    // A failed rollback may leave a replacement password for the wrong host.
+    blocked_secrets: HashSet<String>,
 }
 
 impl<S: SecretStore> Registry<S> {
     pub fn open(path: PathBuf, secrets: S) -> Result<Self> {
-        let profiles: Vec<Profile> = match fs::read(&path) {
-            Ok(data) => {
-                serde_json::from_slice(&data).map_err(|e| format!("连接文件格式错误：{e}"))?
-            }
+        let profiles = match fs::read(&path) {
+            Ok(data) => decode_profiles(&data)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.to_string()),
         };
-        for profile in &profiles {
-            profile.validate()?;
-        }
         Ok(Self {
             path,
             profiles,
             secrets,
+            blocked_secrets: HashSet::new(),
         })
     }
 
@@ -53,61 +186,109 @@ impl<S: SecretStore> Registry<S> {
         &self.profiles
     }
 
-    pub fn resolve(&self, id: &str) -> Result<(Profile, Option<String>)> {
-        let profile = self
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or("连接不存在")?;
-        Ok((profile.clone(), self.secrets.get(id)?))
+    fn position(&self, id: &str) -> Option<usize> {
+        self.profiles.iter().position(|p| p.id == id)
     }
 
-    fn persist(&mut self, next: Vec<Profile>) -> Result<()> {
+    pub fn resolve(&self, id: &str) -> Result<(Profile, Option<String>)> {
+        let index = self.position(id).ok_or("连接不存在")?;
+        if self.blocked_secrets.contains(id) {
+            return Err("密码恢复失败，请重新设置或清空密码".into());
+        }
+        let password = self.secrets.get(id).map_err(|_| "读取连接密码失败")?;
+        Ok((self.profiles[index].clone(), password))
+    }
+
+    fn restore_secret(&mut self, id: &str, previous: Option<String>, cause: &str) -> Result<()> {
+        if self.secrets.set(id, previous).is_err() {
+            self.blocked_secrets.insert(id.to_owned());
+            return Err(format!("{cause}，密码恢复失败，请重新设置或清空密码"));
+        }
+        Ok(())
+    }
+
+    // No change keeps the password. A change with no value clears it.
+    fn persist(&mut self, next: Vec<Profile>, change: Option<(&str, Option<String>)>) -> Result<()> {
         let dir = self.path.parent().ok_or("无效的连接文件路径")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut tmp, &next).map_err(|e| e.to_string())?;
         tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-        tmp.persist(&self.path).map_err(|e| e.to_string())?;
+
+        // Stage the file first. Never publish a changed endpoint if the store
+        // refused to drop the old password. Undo the change if the rename fails.
+        let undo = if let Some((id, password)) = change {
+            let previous = self.secrets.get(id).map_err(|_| "读取连接密码失败")?;
+            if self.secrets.set(id, password).is_err() {
+                // A store may report an error after applying the write. Avoid
+                // another write if we can confirm the previous value is intact.
+                if !matches!(self.secrets.get(id), Ok(current) if current == previous) {
+                    self.restore_secret(id, previous, "保存连接密码失败")?;
+                }
+                return Err("保存连接密码失败".into());
+            }
+            Some((id, previous))
+        } else {
+            None
+        };
+        if let Err(error) = tmp.persist(&self.path) {
+            if let Some((id, previous)) = undo {
+                self.restore_secret(id, previous, "连接文件写入失败")?;
+            }
+            return Err(error.to_string());
+        }
+        if let Some((id, _)) = undo {
+            self.blocked_secrets.remove(id);
+        }
         self.profiles = next;
         Ok(())
     }
 
+    /// Append a new ID or replace the matching profile in place.
+    /// An omitted password is retained only for the same endpoint and account.
+    /// An explicit empty password clears the stored one.
     pub fn save(&mut self, profile: Profile, password: Option<String>) -> Result<()> {
-        profile.validate()?;
-        let mut next = self.profiles.clone();
+        let index = self.position(&profile.id);
+        self.write_profile(index, profile, password)
+    }
+
+    /// Like [Self::save], but never recreate a deleted connection from a stale edit.
+    pub fn update(&mut self, profile: Profile, password: Option<String>) -> Result<()> {
+        let index = self.position(&profile.id).ok_or("连接不存在")?;
+        self.write_profile(Some(index), profile, password)
+    }
+
+    fn write_profile(
+        &mut self,
+        index: Option<usize>,
+        profile: Profile,
+        password: Option<String>,
+    ) -> Result<()> {
+        validate_profile(&profile)?;
+        let keep = password.is_none()
+            && index.is_some_and(|i| {
+                let old = &self.profiles[i];
+                old.driver == profile.driver
+                    && old.host == profile.host
+                    && old.port == profile.port
+                    && old.user == profile.user
+                    && old.tls == profile.tls
+            });
         let id = profile.id.clone();
-        let mut secret = password;
-        if let Some(old) = next.iter_mut().find(|p| p.id == id) {
-            // Never silently forward a session password to a changed endpoint.
-            if secret.is_none()
-                && (old.driver, &old.host, old.port, &old.user, old.tls)
-                    == (
-                        profile.driver,
-                        &profile.host,
-                        profile.port,
-                        &profile.user,
-                        profile.tls,
-                    )
-            {
-                secret = self.secrets.get(&id)?;
-            }
-            *old = profile;
-        } else {
-            next.push(profile);
+        let mut next = self.profiles.clone();
+        match index {
+            Some(i) => next[i] = profile,
+            None => next.push(profile),
         }
-        self.persist(next)?;
-        self.secrets.set(&id, secret.filter(|s| !s.is_empty()))
+        let change = (!keep).then_some((id.as_str(), password.filter(|s| !s.is_empty())));
+        self.persist(next, change)
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
+        let index = self.position(id).ok_or("连接不存在")?;
         let mut next = self.profiles.clone();
-        next.retain(|p| p.id != id);
-        if next.len() == self.profiles.len() {
-            return Err("连接不存在".into());
-        }
-        self.persist(next)?;
-        self.secrets.set(id, None)
+        next.remove(index);
+        self.persist(next, Some((id, None)))
     }
 }
 
