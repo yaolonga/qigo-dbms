@@ -38,6 +38,8 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         }).collect();
         Self { profiles, calls: RefCell::default() }
     }

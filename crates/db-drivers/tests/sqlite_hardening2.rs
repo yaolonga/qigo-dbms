@@ -20,6 +20,8 @@ impl Db {
                 user: String::new(),
                 database: path.to_str().unwrap().into(),
                 tls: false,
+            db_index: 0,
+            timeout_ms: 0,
             },
         }
     }
@@ -38,6 +40,8 @@ impl Db {
                 user: String::new(),
                 database: path.to_str().unwrap().into(),
                 tls: false,
+            db_index: 0,
+            timeout_ms: 0,
             },
         }
     }
@@ -136,6 +140,8 @@ fn memory_identifiers_are_rejected_without_creating_files() {
             user: String::new(),
             database: (*alias).into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         };
         let error = db_drivers::run(&profile, None, "main", Request::Databases).unwrap_err();
         if *alias == ":memory:" {

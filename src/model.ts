@@ -1,4 +1,4 @@
-export const drivers = { mysql: 'MySQL', postgres: 'PostgreSQL', sqlite: 'SQLite' }
+export const drivers = { mysql: 'MySQL', postgres: 'PostgreSQL', sqlite: 'SQLite', redis: 'Redis' }
 export type Driver = keyof typeof drivers
 export interface Profile {
   id: string
@@ -9,6 +9,8 @@ export interface Profile {
   port: number
   database: string
   tls: boolean
+  db_index: number
+  timeout_ms: number
 }
 export type Target = { id: string; database: string }
 export type Relation = { name: string; schema: string; view: boolean }
@@ -34,6 +36,11 @@ export type Request =
   | { kind: 'browse'; table: Relation; page: number; size: number }
   | { kind: 'update'; table: Relation; edit: Edit }
   | { kind: 'query'; sql: string }
+  | { kind: 'redisScan'; cursor: number; pattern: string; count: number }
+  | { kind: 'redisGetKey'; key: string; cursor: number; limit: number }
+  | { kind: 'redisDeleteKey'; key: string }
+  | { kind: 'redisExpireKey'; key: string; ttl_seconds: number }
+  | { kind: 'redisCommand'; command: string }
 export type Reply = {
   databases: string[]
   tables: Relation[]
@@ -41,13 +48,30 @@ export type Reply = {
   browse: Grid
   update: void
   query: Grid
+  redisScan: RedisKeyPage
+  redisGetKey: RedisValue
+  redisDeleteKey: void
+  redisExpireKey: void
+  redisCommand: RedisReply
 }
+export type RedisKey = { key: string; kind: string; ttl_ms: number }
+export type RedisKeyPage = { cursor: number; keys: RedisKey[] }
+export type RedisValue = {
+  key: string
+  kind: string
+  ttl_ms: number
+  value: string
+  cursor: number
+  truncated: boolean
+}
+export type RedisReply = { output: string; truncated: boolean }
 export type Scope = Target & { table?: Relation }
 export type Tab = Scope & { key: string; title: string; sql: string }
 export const titleOf = (t: Relation) => (t.schema ? t.schema + '.' + t.name : t.name)
 export const dbKey = (t: Target) => JSON.stringify([t.id, t.database])
 export const labelOf = (t: Scope) => JSON.stringify([t.id, t.database, t.table?.schema, t.table?.name])
-export const initialDb = (p: Profile) => (p.driver === 'sqlite' ? 'main' : p.database)
+export const initialDb = (p: Profile) =>
+  p.driver === 'sqlite' ? 'main' : p.driver === 'redis' ? String(p.db_index ?? 0) : p.database
 export const sampleSql = `-- 查询最近的订单记录
 SELECT id, customer, product, amount, status, city, created_at
 FROM orders
@@ -64,6 +88,8 @@ export const sampleProfiles: Profile[] = [
     port: 3306,
     user: 'root',
     tls: false,
+    db_index: 0,
+    timeout_ms: 0,
   },
   {
     id: 'analytics',
@@ -74,6 +100,8 @@ export const sampleProfiles: Profile[] = [
     port: 5432,
     user: 'postgres',
     tls: false,
+    db_index: 0,
+    timeout_ms: 0,
   },
   {
     id: 'local',
@@ -84,5 +112,19 @@ export const sampleProfiles: Profile[] = [
     port: 0,
     user: '',
     tls: false,
+    db_index: 0,
+    timeout_ms: 0,
+  },
+  {
+    id: 'cache',
+    name: '缓存演示',
+    driver: 'redis',
+    database: '',
+    host: '127.0.0.1',
+    port: 6379,
+    user: '',
+    tls: false,
+    db_index: 0,
+    timeout_ms: 8000,
   },
 ]

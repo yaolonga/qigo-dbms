@@ -228,6 +228,11 @@ aside {
 .ok {
   color: var(--green);
 }
+.success {
+  color: var(--green);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .error {
   color: var(--danger) !important;
   overflow-wrap: anywhere;
@@ -495,6 +500,9 @@ aside {
 .sqlite {
   color: #67cde8;
 }
+.redis {
+  color: #e34b3f;
+}
 :root:is([data-theme='light'], [data-theme='jade']) .driver {
   color: #186590;
 }
@@ -505,6 +513,134 @@ aside {
 .db-icon,
 .picker > svg:first-child {
   color: var(--accent);
+}
+.redis-panel {
+  min-height: 0;
+}
+.redis-layout {
+  display: grid;
+  grid-template-columns: minmax(250px, 34%) minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.redis-search {
+  display: flex;
+  gap: 6px;
+  min-width: min(420px, 45%);
+}
+.redis-search input,
+.redis-command input {
+  min-width: 0;
+  flex: 1;
+}
+.redis-keys,
+.redis-detail {
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--base);
+}
+.redis-key {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
+  background: transparent;
+}
+.redis-key:hover,
+.redis-key.selected {
+  background: var(--selected);
+}
+.redis-key span:first-child {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.redis-key b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.redis-key small {
+  color: var(--sub);
+}
+.redis-key .ttl {
+  color: var(--sub);
+  white-space: nowrap;
+  font-size: 12px;
+}
+.redis-keys .more {
+  margin: 10px;
+  width: calc(100% - 20px);
+  justify-content: center;
+}
+.redis-detail {
+  padding: 16px;
+}
+.redis-detail-head,
+.redis-ttl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.redis-detail-head {
+  margin-bottom: 14px;
+}
+.redis-detail-head h3,
+.redis-command h3 {
+  margin: 0 0 4px;
+}
+.redis-ttl {
+  margin-bottom: 12px;
+}
+.redis-ttl span {
+  white-space: nowrap;
+}
+.redis-ttl input {
+  width: 120px;
+}
+.redis-value {
+  margin: 0 0 12px;
+  max-height: 42vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+  background: var(--surface);
+  color: var(--code);
+}
+.redis-command {
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+  padding-top: 14px;
+}
+.command-output {
+  margin-top: 10px;
+  max-height: 24vh;
+}
+@media (max-width: 900px) {
+  .redis-layout {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+  .redis-keys {
+    max-height: 35vh;
+  }
+  .redis-search {
+    min-width: 0;
+  }
 }
 .folder {
   padding-left: 44px;

@@ -36,6 +36,8 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         }).collect();
         Self { profiles, visible: Cell::new(ids.len()), calls: RefCell::default() }
     }
@@ -143,12 +145,12 @@ fn discovery_explains_the_blank_rule_only_on_name_fields() {
     let mut count = 0;
     for tool in reply["result"]["tools"].as_array().unwrap() {
         for (key, spec) in tool["inputSchema"]["properties"].as_object().unwrap() {
-            let name = matches!(key.as_str(), "connection_id" | "table" | "schema");
+            let name = matches!(key.as_str(), "connection_id" | "table" | "schema" | "key");
             assert_eq!(spec["description"].as_str().unwrap().contains("默认可忽略字符"), name);
             count += usize::from(name);
         }
     }
-    assert_eq!(count, 5);
+    assert_eq!(count, 13);
     assert!(log.is_empty());
 }
 

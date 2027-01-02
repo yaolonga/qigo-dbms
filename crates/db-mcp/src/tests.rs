@@ -15,6 +15,8 @@ fn profile(id: &str) -> Profile {
         user: "fixture_user".into(),
         database: "fixture_db".into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     }
 }
 
@@ -114,7 +116,10 @@ fn handshake_version_negotiation_and_notification_order() {
     assert_eq!(replies[2]["error"]["code"], -32002);
     let tools = replies[3]["result"]["tools"].as_array().unwrap();
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_connections", "list_tables", "describe_table", "run_query"]);
+    assert_eq!(names, [
+        "list_connections", "list_tables", "describe_table", "run_query",
+        "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+    ]);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     assert_eq!(tools[3]["inputSchema"]["required"], json!(["connection_id","sql"]));
     assert_eq!(replies[4]["error"]["code"], -32600);

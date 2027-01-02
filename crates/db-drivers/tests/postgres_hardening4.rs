@@ -15,6 +15,8 @@ fn check(user: &str, configured: &str, selected: &str, password: &str, expected:
         user: user.into(),
         database: configured.into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let result = db_drivers::run(&p, Some(password), selected, Request::Tables);
     // Avoid printing even the synthetic input or a potentially leaky error on failure.

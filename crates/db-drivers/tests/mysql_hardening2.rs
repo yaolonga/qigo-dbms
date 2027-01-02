@@ -13,6 +13,8 @@ fn profile() -> Profile {
         user: "reader@tenant#cluster".into(),
         database: "库".repeat(65),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     }
 }
 

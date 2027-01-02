@@ -12,6 +12,24 @@ import {
 
 const engine = initSqlJs({ locateFile: () => wasm })
 const databases = new Map<string, Database>()
+type DemoRedisEntry = { kind: string; value: string; ttl_ms: number }
+const redisEntries = new Map<string, Map<string, DemoRedisEntry>>()
+function redisData(profileId: string, database: string) {
+  const key = JSON.stringify([profileId, database])
+  let entries = redisEntries.get(key)
+  if (!entries) {
+    entries = new Map([
+      ['session:demo', { kind: 'string', value: '用户登录状态', ttl_ms: 86_400_000 }],
+      ['cart:1001', { kind: 'hash', value: 'sku-1 = 2\nsku-2 = 1', ttl_ms: -1 }],
+      ['queue:emails', { kind: 'list', value: '欢迎邮件\n订单通知\n发票提醒', ttl_ms: 3_600_000 }],
+      ['tags:featured', { kind: 'set', value: 'redis\ndbms\nqigo', ttl_ms: -1 }],
+      ['scores', { kind: 'zset', value: 'alice = 98\nbob = 91', ttl_ms: -1 }],
+      ['events', { kind: 'stream', value: '[1-0, action, login]\n[2-0, action, browse]', ttl_ms: -1 }],
+    ])
+    redisEntries.set(key, entries)
+  }
+  return entries
+}
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"'
 
 function seed(db: Database) {
@@ -148,6 +166,48 @@ function query(db: Database, sql: string): Grid {
 
 async function execute(profile: Profile, database: string, r: Request) {
   const primary = initialDb(profile) || 'main'
+  if (profile.driver === 'redis' && r.kind.startsWith('redis')) {
+    const entries = redisData(profile.id, database)
+    if (r.kind === 'redisScan') {
+      const pattern = r.pattern || '*'
+      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')
+      const matcher = new RegExp('^' + escaped + '$')
+      const keys = [...entries.keys()].filter((key) => matcher.test(key))
+      const start = r.cursor
+      const rows = keys.slice(start, start + r.count).map((key) => ({ key, ...entries.get(key)! }))
+      const cursor = start + rows.length < keys.length ? start + rows.length : 0
+      return { cursor, keys: rows.map(({ key, kind, ttl_ms }) => ({ key, kind, ttl_ms })) }
+    }
+    if (r.kind === 'redisGetKey') {
+      const entry = entries.get(r.key)
+      if (!entry) throw Error('Redis 键不存在')
+      const lines = entry.value.split('\n')
+      const values = entry.kind === 'string' ? [entry.value.slice(r.cursor, r.cursor + 64 * 1024)] : lines.slice(r.cursor, r.cursor + r.limit)
+      const next = entry.kind === 'string'
+        ? r.cursor + values[0].length < entry.value.length ? r.cursor + values[0].length : 0
+        : r.cursor + values.length < lines.length ? r.cursor + values.length : 0
+      return { key: r.key, kind: entry.kind, ttl_ms: entry.ttl_ms, value: values.join('\n'), cursor: next, truncated: next !== 0 }
+    }
+    if (r.kind === 'redisDeleteKey') {
+      entries.delete(r.key)
+      return undefined
+    }
+    if (r.kind === 'redisExpireKey') {
+      const entry = entries.get(r.key)
+      if (!entry) throw Error('Redis 键不存在')
+      entry.ttl_ms = r.ttl_seconds === -1 ? -1 : r.ttl_seconds * 1000
+      return undefined
+    }
+    if (r.kind === 'redisCommand') {
+      const command = r.command.trim().split(/\s+/)
+      const name = command[0]?.toUpperCase()
+      if (['FLUSHALL', 'FLUSHDB', 'SHUTDOWN', 'CONFIG', 'KEYS'].includes(name)) throw Error('危险 Redis 命令已拦截')
+      if (name === 'PING') return { output: 'PONG', truncated: false }
+      if (name === 'DBSIZE') return { output: String(entries.size), truncated: false }
+      if (name === 'GET' && command[1]) return { output: entries.get(command[1])?.value ?? '(nil)', truncated: false }
+      return { output: '演示模式未实现该命令', truncated: false }
+    }
+  }
   if (r.kind === 'databases')
     return profile.id === 'shop' && profile.driver !== 'sqlite'
       ? [...new Set([primary, 'report_db', 'test_db'])]
@@ -173,6 +233,9 @@ async function execute(profile: Profile, database: string, r: Request) {
         )[0]
         ?.values.map(([name, kind]) => ({ name: String(name), schema: '', view: kind === 'view' })) ?? []
     )
+  if (r.kind !== 'describe' && r.kind !== 'browse' && r.kind !== 'update') {
+    throw Error('演示模式不支持该请求')
+  }
   const structure = describe(db, r.table)
   if (r.kind === 'describe') return structure
   const keys = structure.columns.filter((c) => c.pk).sort((a, b) => a.pk - b.pk)
@@ -222,6 +285,8 @@ self.onmessage = async ({ data }) => {
         db.close()
         databases.delete(key)
       }
+    for (const key of redisEntries.keys())
+      if (JSON.parse(key)[0] === data.remove) redisEntries.delete(key)
     return
   }
   const { seq, profile, database, request } = data

@@ -23,6 +23,8 @@ fn exercise(driver: Driver, user: &str, initial: &str, port_env: &str) {
         user: user.into(),
         database: initial.into(),
         tls: false,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let name = format!("qigo_test_{}", std::process::id());
     let run = |db: &str, r| db_drivers::run(&p, None, db, r).unwrap();

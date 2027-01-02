@@ -31,6 +31,8 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         }).collect();
         Self { profiles, calls: RefCell::default() }
     }
@@ -126,7 +128,10 @@ fn percent_escaped_tools_and_keys_never_dispatch_or_override_exact_fields() {
     let mut log = vec![];
     let mut server = host.ready(&mut log, &[Access::ReadWrite]);
     let mut expected = vec![];
-    for tool in ["list_connections", "list_tables", "describe_table", "run_query"] {
+    for tool in [
+        "list_connections", "list_tables", "describe_table", "run_query",
+        "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+    ] {
         let params = json!({"name":tool.replace('_', "%5F"),"arguments":null});
         assert_eq!(call(&mut server, params), invalid_params());
         expected.push(invalid(None, "unknown_tool", None));

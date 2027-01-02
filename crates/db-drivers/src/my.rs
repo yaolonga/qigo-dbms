@@ -778,6 +778,8 @@ mod tests {
             user: "reader@tenant#cluster".into(),
             database: String::new(),
             tls: true,
+            db_index: 0,
+            timeout_ms: 0,
         }
     }
 

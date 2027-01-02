@@ -32,6 +32,33 @@ fn delete_profile(state: State<'_, Connections>, id: String) -> Result<()> {
 }
 
 #[tauri::command]
+async fn test_connection(
+    state: State<'_, Connections>,
+    profile: Profile,
+    password: Option<String>,
+) -> Result<()> {
+    profile.validate()?;
+    let effective_password = if password.is_some() {
+        password
+    } else {
+        let registry = state.lock()?;
+        registry.resolve(&profile.id).ok().and_then(|(old, secret)| {
+            let same_endpoint = old.driver == profile.driver
+                && old.host == profile.host
+                && old.port == profile.port
+                && old.user == profile.user
+                && old.tls == profile.tls;
+            same_endpoint.then_some(secret).flatten()
+        })
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        db_drivers::run(&profile, effective_password.as_deref(), "", Request::Databases).map(|_| ())
+    })
+    .await
+    .map_err(|_| "数据库测试任务中断".to_string())?
+}
+
+#[tauri::command]
 async fn request_db(
     state: State<'_, Connections>,
     id: String,
@@ -59,6 +86,7 @@ fn main() {
             list_profiles,
             save_profile,
             delete_profile,
+            test_connection,
             request_db
         ])
         .run(tauri::generate_context!())

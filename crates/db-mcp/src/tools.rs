@@ -1,5 +1,8 @@
 use crate::{rpc::RpcError, sql, Access, Executor, Server};
-use db_core::{Driver, Request, Response, Table, MAX_ROWS};
+use db_core::{
+    dangerous_redis_command, is_read_only_redis_command, parse_redis_command, Driver,
+    RedisKeyPage, RedisReply, RedisValue, Request, Response, Table, MAX_ROWS,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{
@@ -56,11 +59,17 @@ enum Tool {
     ListTables,
     DescribeTable,
     RunQuery,
+    ListKeys,
+    GetKey,
+    DeleteKey,
+    ExpireKey,
+    RunRedisCommand,
 }
 
 impl Tool {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 9] = [
         Self::ListConnections, Self::ListTables, Self::DescribeTable, Self::RunQuery,
+        Self::ListKeys, Self::GetKey, Self::DeleteKey, Self::ExpireKey, Self::RunRedisCommand,
     ];
 
     fn name(self) -> &'static str {
@@ -69,6 +78,11 @@ impl Tool {
             Self::ListTables => "list_tables",
             Self::DescribeTable => "describe_table",
             Self::RunQuery => "run_query",
+            Self::ListKeys => "list_keys",
+            Self::GetKey => "get_key",
+            Self::DeleteKey => "delete_key",
+            Self::ExpireKey => "expire_key",
+            Self::RunRedisCommand => "run_redis_command",
         }
     }
 
@@ -109,6 +123,35 @@ impl Tool {
                 });
                 required.push("sql");
                 "按连接权限执行单条查询或受限写入"
+            }
+            Self::ListKeys => {
+                properties["cursor"] = json!({"type":"integer", "minimum":0, "description":"SCAN 游标，默认从 0 开始"});
+                properties["pattern"] = json!({"type":"string", "maxLength":512, "default":"*", "description":"Redis glob 搜索模式，默认匹配全部键"});
+                properties["count"] = json!({"type":"integer", "minimum":1, "maximum":200, "default":50, "description":"本页期望返回的键数量"});
+                "使用 SCAN 分页列出 Redis 键，并返回类型和 TTL"
+            }
+            Self::GetKey => {
+                properties["key"] = name("Redis 键");
+                properties["cursor"] = json!({"type":"integer", "minimum":0, "description":"值的分页游标，默认从 0 开始"});
+                properties["limit"] = json!({"type":"integer", "minimum":1, "maximum":200, "default":50, "description":"本页期望返回的值数量"});
+                required.push("key");
+                "分页读取一个 Redis 键的值，不执行 KEYS"
+            }
+            Self::DeleteKey => {
+                properties["key"] = name("Redis 键");
+                required.push("key");
+                "删除一个 Redis 键，需连接授予读写权限"
+            }
+            Self::ExpireKey => {
+                properties["key"] = name("Redis 键");
+                properties["ttl_seconds"] = json!({"type":"integer", "minimum":-1, "description":"过期秒数，-1 表示取消过期"});
+                required.extend(["key", "ttl_seconds"]);
+                "修改一个 Redis 键的 TTL，-1 表示取消过期时间"
+            }
+            Self::RunRedisCommand => {
+                properties["command"] = json!({"type":"string", "minLength":1, "maxLength":MAX_SQL_BYTES, "description":format!("单条 Redis 命令，最多 {MAX_SQL_BYTES} 个 UTF-8 字节，危险命令会被拦截")});
+                required.push("command");
+                "执行受安全策略限制的 Redis 命令"
             }
         };
         let mut description = usage.to_owned();
@@ -217,11 +260,73 @@ fn parse_request(tool: Tool, mut args: Arguments) -> Result<Option<(String, Requ
             }
             Some((id, Request::Query { sql }))
         }
+        Tool::ListKeys => {
+            let id = take_name(&mut args, "connection_id")?;
+            let cursor = take_u64(&mut args, "cursor", 0)?;
+            let pattern = take_optional_string(&mut args, "pattern", "*")?;
+            if pattern.len() > 512 || pattern.contains(['\0', '\r', '\n']) {
+                return Err(ParamError::InvalidValue("pattern"));
+            }
+            let count = take_u64(&mut args, "count", 50)?.clamp(1, 200) as u32;
+            Some((id, Request::RedisScan { cursor, pattern, count }))
+        }
+        Tool::GetKey => {
+            let id = take_name(&mut args, "connection_id")?;
+            let key = take_name(&mut args, "key")?;
+            let cursor = take_u64(&mut args, "cursor", 0)?;
+            let limit = take_u64(&mut args, "limit", 50)?.clamp(1, 200) as u32;
+            Some((id, Request::RedisGetKey { key, cursor, limit }))
+        }
+        Tool::DeleteKey => {
+            let id = take_name(&mut args, "connection_id")?;
+            let key = take_name(&mut args, "key")?;
+            Some((id, Request::RedisDeleteKey { key }))
+        }
+        Tool::ExpireKey => {
+            let id = take_name(&mut args, "connection_id")?;
+            let key = take_name(&mut args, "key")?;
+            let ttl_seconds = take_i64(&mut args, "ttl_seconds")?;
+            if ttl_seconds < -1 { return Err(ParamError::InvalidValue("ttl_seconds")); }
+            Some((id, Request::RedisExpireKey { key, ttl_seconds }))
+        }
+        Tool::RunRedisCommand => {
+            let id = take_name(&mut args, "connection_id")?;
+            let command = take_string(&mut args, "command")?;
+            if command.len() > MAX_SQL_BYTES || command.trim().is_empty() {
+                return Err(ParamError::InvalidValue("command"));
+            }
+            parse_redis_command(&command).map_err(|_| ParamError::InvalidValue("command"))?;
+            Some((id, Request::RedisCommand { command }))
+        }
     };
     if !args.is_empty() {
         return Err(ParamError::Unexpected);
     }
     Ok(request)
+}
+
+fn take_u64(args: &mut Arguments, field: &'static str, default: u64) -> Result<u64, ParamError> {
+    match args.remove(field) {
+        None => Ok(default),
+        Some(Value::Number(value)) => value.as_u64().ok_or(ParamError::InvalidValue(field)),
+        Some(_) => Err(ParamError::WrongType(field)),
+    }
+}
+
+fn take_i64(args: &mut Arguments, field: &'static str) -> Result<i64, ParamError> {
+    match args.remove(field) {
+        None => Err(ParamError::Missing(field)),
+        Some(Value::Number(value)) => value.as_i64().ok_or(ParamError::InvalidValue(field)),
+        Some(_) => Err(ParamError::WrongType(field)),
+    }
+}
+
+fn take_optional_string(args: &mut Arguments, field: &'static str, default: &str) -> Result<String, ParamError> {
+    match args.remove(field) {
+        None => Ok(default.to_owned()),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(ParamError::WrongType(field)),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +336,8 @@ enum Failure {
     Denied(sql::Denial),
     Execution,
     Internal,
+    RedisDangerous,
+    RedisReadOnly,
 }
 
 impl Failure {
@@ -246,6 +353,8 @@ impl Failure {
             Self::Denied(ReadOnly) => "read_only",
             Self::Execution => "execution_failed",
             Self::Internal => "internal_error",
+            Self::RedisDangerous => "dangerous_redis_command",
+            Self::RedisReadOnly => "read_only",
         }
     }
 }
@@ -430,6 +539,30 @@ impl<E: Executor, W: Write> Server<E, W> {
                     .map_err(Failure::Denied)?;
             }
             Request::Tables => {}
+            Request::RedisScan { .. }
+            | Request::RedisGetKey { .. }
+            | Request::RedisDeleteKey { .. }
+            | Request::RedisExpireKey { .. }
+            | Request::RedisCommand { .. } => {
+                if grant.profile.driver != Driver::Redis {
+                    return Err(Failure::InvalidParams(ParamError::InvalidValue("connection_id")));
+                }
+                if matches!(request, Request::RedisDeleteKey { .. } | Request::RedisExpireKey { .. })
+                    && grant.access == Access::ReadOnly
+                {
+                    return Err(Failure::RedisReadOnly);
+                }
+                if let Request::RedisCommand { command } = &request {
+                    let args = parse_redis_command(command)
+                        .map_err(|_| Failure::InvalidParams(ParamError::InvalidValue("command")))?;
+                    if dangerous_redis_command(&args) {
+                        return Err(Failure::RedisDangerous);
+                    }
+                    if grant.access == Access::ReadOnly && !is_read_only_redis_command(&args) {
+                        return Err(Failure::RedisReadOnly);
+                    }
+                }
+            }
             _ => return Err(Failure::Internal),
         }
 
@@ -448,6 +581,11 @@ impl<E: Executor, W: Write> Server<E, W> {
                     grid.truncated = true;
                 }
             }
+            (Tool::ListKeys, Response::RedisKeys(RedisKeyPage { .. }))
+            | (Tool::GetKey, Response::RedisValue(RedisValue { .. }))
+            | (Tool::RunRedisCommand, Response::RedisReply(RedisReply { .. }))
+            | (Tool::DeleteKey, Response::Updated)
+            | (Tool::ExpireKey, Response::Updated) => {}
             _ => return Err(Failure::Internal),
         }
         serde_json::to_value(response).map_err(|_| Failure::Internal)

@@ -141,6 +141,7 @@ fn updates_bind_null_first_then_composite_keys_in_declared_order() {
                 r#"UPDATE "业`"" 务"."order" SET "列 ""`值" = ? "#,
                 r#"WHERE "租 户" = ? AND "select" = ? AND "a""`b" = ?"#
             ),
+            Driver::Redis => unreachable!(),
         };
         let (sql, values) = driver.update_sql(&t, &s, &e).unwrap();
         assert_eq!(sql, expected, "{driver:?}");
@@ -301,6 +302,7 @@ fn legacy_quoting_preserves_raw_names_while_checked_paths_reject_dots() {
             Driver::Postgres | Driver::Sqlite => {
                 (r#""a.`""b""#, r#""甲""` 乙"."a.`""b""#)
             }
+            Driver::Redis => unreachable!(),
         };
         assert_eq!(driver.quote(&t.name), name);
         assert_eq!(driver.qualified(&table("", &t.name)), name);

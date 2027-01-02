@@ -13,6 +13,8 @@ fn check(user: &str, configured: &str, selected: &str, expected: &str) {
         user: user.into(),
         database: configured.into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let password = ["fake", "-独立", "%3D", "\u{2066}"].concat();
     let result = db_drivers::run(&profile, Some(&password), selected, Request::Tables);

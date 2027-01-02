@@ -698,6 +698,8 @@ mod tests {
             user: "用户".into(),
             database: String::new(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         }
     }
 

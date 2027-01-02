@@ -42,7 +42,10 @@ fn disconnected_binary_has_no_grants_and_separates_stdout_from_audit() {
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["list_connections", "list_tables", "describe_table", "run_query"]
+        [
+            "list_connections", "list_tables", "describe_table", "run_query",
+            "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+        ]
     );
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[2]["result"]["content"][0]["text"], "[]");
@@ -60,7 +63,10 @@ fn disconnected_binary_has_no_grants_and_separates_stdout_from_audit() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(events.len(), 5);
-    for (event, name) in events.iter().zip(names.into_iter().chain(["run_query"])) {
+    for (event, name) in events
+        .iter()
+        .zip(names.into_iter().take(4).chain(std::iter::once("run_query")))
+    {
         assert_eq!(event["tool"], name);
         assert_eq!(event["connection_id"], Value::Null);
         assert_eq!(event["access"], Value::Null);

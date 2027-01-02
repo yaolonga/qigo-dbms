@@ -1,6 +1,7 @@
 //! Synchronous API. Call from a blocking worker, never from the UI thread.
 mod my;
 mod pg;
+mod redis;
 mod sqlite;
 
 use db_core::*;
@@ -40,6 +41,7 @@ fn open_session(profile: &Profile, password: Option<&str>, db: &str) -> Result<B
         Driver::Sqlite => Ok(Box::new(sqlite::Sqlite::open(&profile.database)?)),
         Driver::Mysql => Ok(Box::new(my::Mysql::open(profile, password, db)?)),
         Driver::Postgres => Ok(Box::new(pg::Pg::open(profile, password, db)?)),
+        Driver::Redis => Ok(Box::new(redis::Redis::open(profile, password, db)?)),
     }
 }
 
@@ -49,6 +51,21 @@ trait Session: Send {
     fn describe(&mut self, table: &Table) -> Result<Structure>;
     fn query(&mut self, sql: &str) -> Result<Grid>;
     fn update(&mut self, sql: &str, params: Vec<Cell>) -> Result<()>;
+    fn redis_scan(&mut self, _cursor: u64, _pattern: &str, _count: u32) -> Result<RedisKeyPage> {
+        Err("当前连接不是 Redis".into())
+    }
+    fn redis_get_key(&mut self, _key: &str, _cursor: u64, _limit: u32) -> Result<RedisValue> {
+        Err("当前连接不是 Redis".into())
+    }
+    fn redis_delete_key(&mut self, _key: &str) -> Result<bool> {
+        Err("当前连接不是 Redis".into())
+    }
+    fn redis_expire_key(&mut self, _key: &str, _ttl_seconds: i64) -> Result<bool> {
+        Err("当前连接不是 Redis".into())
+    }
+    fn redis_command(&mut self, _command: &str) -> Result<RedisReply> {
+        Err("当前连接不是 Redis".into())
+    }
 
     /// Backends may refine this for their native error type. SQL errors leave
     /// a healthy session in the pool, while common transport failures are
@@ -107,6 +124,28 @@ fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Res
             session.update(&sql, params)?;
             Response::Updated
         }
+        Request::RedisScan { cursor, pattern, count } => {
+            if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
+            Response::RedisKeys(session.redis_scan(*cursor, pattern, *count)?)
+        }
+        Request::RedisGetKey { key, cursor, limit } => {
+            if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
+            Response::RedisValue(session.redis_get_key(key, *cursor, *limit)?)
+        }
+        Request::RedisDeleteKey { key } => {
+            if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
+            session.redis_delete_key(key)?;
+            Response::Updated
+        }
+        Request::RedisExpireKey { key, ttl_seconds } => {
+            if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
+            session.redis_expire_key(key, *ttl_seconds)?;
+            Response::Updated
+        }
+        Request::RedisCommand { command } => {
+            if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
+            Response::RedisReply(session.redis_command(command)?)
+        }
     })
 }
 
@@ -162,6 +201,7 @@ impl PoolKey {
                 Driver::Mysql => 1,
                 Driver::Postgres => 2,
                 Driver::Sqlite => 3,
+                Driver::Redis => 4,
             },
             host: profile.host.clone(),
             port: profile.port,

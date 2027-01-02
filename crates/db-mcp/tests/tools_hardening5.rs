@@ -41,6 +41,8 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         }).collect();
         Self { profiles, unavailable: Cell::new(false), calls: RefCell::default() }
     }
@@ -161,12 +163,12 @@ fn discovery_describes_format_characters_only_for_identifiers() {
     let mut count = 0;
     for tool in reply["result"]["tools"].as_array().unwrap() {
         for (key, spec) in tool["inputSchema"]["properties"].as_object().unwrap() {
-            let identifier = matches!(key.as_str(), "connection_id" | "table" | "schema");
+            let identifier = matches!(key.as_str(), "connection_id" | "table" | "schema" | "key");
             assert_eq!(spec["description"].as_str().unwrap().contains("格式字符"), identifier);
             count += usize::from(identifier);
         }
     }
-    assert_eq!(count, 5);
+    assert_eq!(count, 13);
     assert!(log.is_empty());
 }
 

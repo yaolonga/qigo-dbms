@@ -48,6 +48,10 @@ struct StoredProfile {
     user: String,
     database: String,
     tls: bool,
+    #[serde(default)]
+    db_index: u32,
+    #[serde(default)]
+    timeout_ms: u32,
     #[serde(flatten)]
     extra: HashMap<String, IgnoredAny>,
 }
@@ -83,6 +87,8 @@ impl StoredProfile {
             user: self.user,
             database: self.database,
             tls: self.tls,
+            db_index: self.db_index,
+            timeout_ms: self.timeout_ms,
         };
         validate_profile(&profile)?;
         Ok(profile)
@@ -311,6 +317,8 @@ mod tests {
             user: "test".into(),
             database: "".into(),
             tls: true,
+            db_index: 0,
+            timeout_ms: 0,
         };
         registry
             .save(p.clone(), Some("仅内存占位文本".into()))

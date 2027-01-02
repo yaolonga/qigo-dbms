@@ -29,6 +29,8 @@ fn profile(id: &str) -> Profile {
         user: "fixture".into(),
         database: "demo".into(),
         tls: false,
+            db_index: 0,
+            timeout_ms: 0,
     }
 }
 

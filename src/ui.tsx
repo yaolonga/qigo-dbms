@@ -17,16 +17,17 @@ import {
 import mysql from 'simple-icons/icons/mysql.svg'
 import postgres from 'simple-icons/icons/postgresql.svg'
 import sqlite from 'simple-icons/icons/sqlite.svg'
+import redis from 'simple-icons/icons/redis.svg'
 import { drivers, type Driver, type Profile } from './model'
 import { filterHistory, type HistorySort, type HistoryStatus, type LogEntry } from './historyFilter'
-import { demo } from './api'
+import { demo, testConnection } from './api'
 
 export type { LogEntry }
 export const themes = { dark: '深海蓝', ink: '曜石黑', light: '晴空白', jade: '竹青绿' }
 export type Theme = keyof typeof themes
 
 export function DriverIcon({ driver, size = 19 }: { driver: Driver; size?: number }) {
-  const url = 'url(' + { mysql, postgres, sqlite }[driver] + ')'
+  const url = 'url(' + { mysql, postgres, sqlite, redis }[driver] + ')'
   return (
     <i
       aria-label={drivers[driver]}
@@ -77,10 +78,12 @@ export function Modal({
 const defaults = (driver: Driver) => ({
   driver,
   host: driver === 'sqlite' ? '' : '127.0.0.1',
-  port: driver === 'mysql' ? 3306 : driver === 'postgres' ? 5432 : 0,
+  port: driver === 'mysql' ? 3306 : driver === 'postgres' ? 5432 : driver === 'redis' ? 6379 : 0,
   database: driver === 'postgres' ? 'postgres' : '',
   user: driver === 'mysql' ? 'root' : driver === 'postgres' ? 'postgres' : '',
-  tls: driver !== 'sqlite',
+  tls: driver !== 'sqlite' && driver !== 'redis',
+  db_index: driver === 'redis' ? 0 : 0,
+  timeout_ms: driver === 'redis' ? 8000 : 0,
 })
 
 export function ProfileModal({
@@ -107,7 +110,10 @@ export function ProfileModal({
   const [deleting, confirmDelete] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState('')
   const file = form.driver === 'sqlite'
+  const redisConnection = form.driver === 'redis'
   const change = (patch: Partial<Profile>) => set((prev) => ({ ...prev, ...patch }))
   return (
     <Modal title={deleting ? '删除连接' : current ? '编辑连接' : '新建连接'} close={close}>
@@ -120,7 +126,7 @@ export function ProfileModal({
             else {
               if (!form.name.trim()) throw Error('请输入连接名称')
               if (file && !form.database.trim()) throw Error('请输入 SQLite 文件路径')
-              if (!file && (!form.host.trim() || !form.user.trim())) throw Error('请填写主机和用户名')
+              if (!file && (!form.host.trim() || (!redisConnection && !form.user.trim()))) throw Error('请填写主机和用户名')
               if (!file && /[@/]/.test(form.host)) throw Error('主机仅填写地址，请将账号和密码填入对应字段')
               await save(
                 { ...form, name: form.name.trim(), host: form.host.trim(), database: form.database.trim() },
@@ -197,10 +203,10 @@ export function ProfileModal({
                   </label>
                 </div>
                 <label>
-                  用户名
+                  {redisConnection ? '用户名（可选）' : '用户名'}
                   <input
                     autoComplete="off"
-                    required
+                    required={!redisConnection}
                     value={form.user}
                     onChange={(e) => change({ user: e.target.value })}
                   />
@@ -226,24 +232,40 @@ export function ProfileModal({
                   </div>
                 </label>
                 <label>
-                  默认数据库
+                  {redisConnection ? 'Redis 数据库索引' : '默认数据库'}
                   <input
-                    value={form.database}
-                    placeholder="可选"
-                    onChange={(e) => change({ database: e.target.value })}
+                    type={redisConnection ? 'number' : 'text'}
+                    min={redisConnection ? 0 : undefined}
+                    value={redisConnection ? form.db_index : form.database}
+                    placeholder={redisConnection ? '0' : '可选'}
+                    onChange={(e) =>
+                      change(redisConnection ? { db_index: Math.max(0, Number(e.target.value)) } : { database: e.target.value })
+                    }
                   />
                 </label>
+                {redisConnection && (
+                  <label>
+                    连接超时（毫秒）
+                    <input
+                      type="number"
+                      min={100}
+                      max={120000}
+                      value={form.timeout_ms || 8000}
+                      onChange={(e) => change({ timeout_ms: Number(e.target.value) })}
+                    />
+                  </label>
+                )}
                 <label className="check">
                   <input
                     type="checkbox"
                     checked={form.tls}
                     onChange={(e) => change({ tls: e.target.checked })}
                   />
-                  使用 TLS 并验证服务器证书
+                  {redisConnection ? '使用 TLS 并验证服务器证书' : '使用 TLS 并验证服务器证书'}
                 </label>
               </>
             )}
-            <p className="note">
+          <p className="note">
               {demo
                 ? '演示模式仅使用内存示例库，忽略密码，不访问外部数据库。'
                 : '密码仅在本次运行中保留。更改主机、端口、账号或 TLS 设置后请重新输入。'}
@@ -251,6 +273,7 @@ export function ProfileModal({
           </>
         )}
         {error && <p className="error">{error}</p>}
+        {testResult && <p className={testResult.startsWith('连接成功') ? 'success' : 'error'}>{testResult}</p>}
         <div className="actions">
           {current && !deleting && (
             <button type="button" className="danger" onClick={() => confirmDelete(true)}>
@@ -262,6 +285,35 @@ export function ProfileModal({
           <button type="button" className="secondary" onClick={close}>
             取消
           </button>
+          {!deleting && (
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy || testing}
+              onClick={async () => {
+                setTesting(true)
+                setTestResult('')
+                setError('')
+                try {
+                  if (!form.name.trim()) throw Error('请输入连接名称')
+                  if (file && !form.database.trim()) throw Error('请输入 SQLite 文件路径')
+                  if (!file && (!form.host.trim() || (!redisConnection && !form.user.trim()))) throw Error('请填写主机和用户名')
+                  if (!file && /[@/]/.test(form.host)) throw Error('主机仅填写地址，请将账号和密码填入对应字段')
+                  await testConnection(
+                    { ...form, name: form.name.trim(), host: form.host.trim(), database: form.database.trim() },
+                    file ? '' : password,
+                  )
+                  setTestResult('连接成功')
+                } catch (e) {
+                  setTestResult(String(e))
+                } finally {
+                  setTesting(false)
+                }
+              }}
+            >
+              {testing ? '测试中…' : '测试连接'}
+            </button>
+          )}
           <button className={deleting ? 'destructive' : 'primary'} disabled={busy}>
             {deleting ? '确认删除' : '保存连接'}
           </button>

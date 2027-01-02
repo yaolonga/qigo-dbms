@@ -400,6 +400,7 @@ impl Driver {
                 Self::Mysql => Cow::Owned(column.name.to_lowercase()),
                 Self::Sqlite => Cow::Owned(column.name.to_ascii_lowercase()),
                 Self::Postgres => Cow::Borrowed(column.name.as_str()),
+                Self::Redis => Cow::Borrowed(column.name.as_str()),
             };
             if !seen.insert(identity) {
                 return Err("表结构包含重复列名，无法编辑".into());

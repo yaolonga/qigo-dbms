@@ -55,6 +55,8 @@ fn session(driver: Driver, cases: &[Case<'_>]) {
         user: "fixture".into(),
         database: "fixture.db".into(),
         tls: false,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let init = json!({
         "jsonrpc":"2.0", "id":0, "method":"initialize",

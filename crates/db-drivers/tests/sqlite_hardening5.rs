@@ -32,6 +32,8 @@ impl Db {
             user: String::new(),
             database: dir.path().join("样本.db").to_str().unwrap().into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         };
         Self { dir, profile }
     }

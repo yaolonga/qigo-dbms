@@ -23,6 +23,11 @@ export async function remove(id: string) {
   worker?.postMessage({ remove: id })
 }
 
+export async function testConnection(profile: Profile, password?: string): Promise<void> {
+  if (demo) return
+  await invoke('test_connection', { profile, password: password ?? null })
+}
+
 // A worker keeps long-running demonstration SQL off the UI thread.
 let worker: Worker | undefined
 let sequence = 0

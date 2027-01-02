@@ -3,7 +3,7 @@ import type { EditorState, TransactionSpec } from '@codemirror/state'
 import { formatDialect, mysql, postgresql, sqlite } from 'sql-formatter'
 import type { Driver } from './model'
 
-const dialects = { mysql, postgres: postgresql, sqlite }
+const dialects = { mysql, postgres: postgresql, sqlite, redis: sqlite }
 
 function quoteEnd(sql: string, start: number, escape: boolean) {
   const close = sql[start] === '[' ? ']' : sql[start]

@@ -160,6 +160,9 @@ impl From<Driver> for DatabaseKind {
             Driver::Mysql => Self::Mysql,
             Driver::Postgres => Self::Postgres,
             Driver::Sqlite => Self::Sqlite,
+            // Redis does not use SQL dialect generation. Keep this conversion
+            // total for shared callers that only need a placeholder dialect.
+            Driver::Redis => Self::Sqlite,
         }
     }
 }

@@ -27,6 +27,8 @@ import {
   type Structure,
   type Tab,
   type Target,
+  type RedisKey,
+  type RedisValue,
 } from './model'
 import { DriverIcon, type LogEntry } from './ui'
 import { DataGrid, StructureView } from './Grid'
@@ -42,7 +44,7 @@ const syntax = HighlightStyle.define([
   { tag: tags.punctuation, color: 'var(--sub)' },
   { tag: tags.name, color: 'var(--code)' },
 ])
-const dialects = { mysql: MySQL, postgres: PostgreSQL, sqlite: SQLite }
+const dialects = { mysql: MySQL, postgres: PostgreSQL, sqlite: SQLite, redis: SQLite }
 function ErrorBox({ error }: { error: string }) {
   return (
     <div className="error-panel" role="alert">
@@ -414,6 +416,146 @@ export function TablePanel({
       ) : (
         <Loading />
       )}
+    </div>
+  )
+}
+
+export function RedisPanel({ target }: { target: Target }) {
+  const [pattern, setPattern] = useState('*')
+  const [keys, setKeys] = useState<RedisKey[]>([])
+  const [cursor, setCursor] = useState(0)
+  const [value, setValue] = useState<RedisValue>()
+  const [ttl, setTtl] = useState('')
+  const [command, setCommand] = useState('PING')
+  const [reply, setReply] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  async function scan(reset = true) {
+    if (reset) {
+      setBusy(true)
+      setKeys([])
+      setCursor(0)
+      setValue(undefined)
+    } else setLoadingMore(true)
+    setError('')
+    try {
+      const data = await request(target, { kind: 'redisScan', cursor: reset ? 0 : cursor, pattern, count: 50 })
+      setKeys((previous) => (reset ? data.keys : [...previous, ...data.keys]))
+      setCursor(data.cursor)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+      setLoadingMore(false)
+    }
+  }
+
+  async function showKey(key: string, nextCursor = 0) {
+    setError('')
+    try {
+      const data = await request(target, { kind: 'redisGetKey', key, cursor: nextCursor, limit: 50 })
+      setValue(data)
+      setTtl(data.ttl_ms < 0 ? '-1' : String(Math.ceil(data.ttl_ms / 1000)))
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function removeKey() {
+    if (!value || !window.confirm(`确认删除 Redis 键「${value.key}」？此操作不可撤销。`)) return
+    try {
+      await request(target, { kind: 'redisDeleteKey', key: value.key })
+      setValue(undefined)
+      await scan(true)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function updateTtl() {
+    if (!value) return
+    const seconds = Number(ttl)
+    if (!Number.isInteger(seconds) || seconds < -1) {
+      setError('TTL 必须是 -1 或不小于 0 的整数')
+      return
+    }
+    if (!window.confirm(`确认将「${value.key}」的 TTL 修改为 ${seconds === -1 ? '永久' : seconds + ' 秒'}？`)) return
+    try {
+      await request(target, { kind: 'redisExpireKey', key: value.key, ttl_seconds: seconds })
+      await showKey(value.key, 0)
+      await scan(true)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function runCommand() {
+    if (!command.trim()) return
+    setBusy(true)
+    setError('')
+    try {
+      const data = await request(target, { kind: 'redisCommand', command })
+      setReply(data.output + (data.truncated ? '\n…结果已截断' : ''))
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    scan(true)
+    // The selected Redis connection is the data source for this panel.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target.id, target.database])
+
+  return (
+    <div className="table-panel redis-panel">
+      <div className="table-tools">
+        <b>Redis 键浏览</b>
+        <span className="note">DB {target.database || '0'} · SCAN 分页</span>
+        <span className="grow" />
+        <form
+          className="redis-search"
+          onSubmit={(e) => {
+            e.preventDefault()
+            scan(true)
+          }}
+        >
+          <input aria-label="键搜索模式" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="键 pattern，例如 user:*" />
+          <button className="primary">搜索</button>
+        </form>
+      </div>
+      {error && <ErrorBox error={error} />}
+      <div className="redis-layout">
+        <section className="redis-keys" aria-label="Redis 键列表">
+          {busy && !keys.length ? <Loading /> : !keys.length ? <div className="empty">没有匹配的键</div> : keys.map((row) => (
+            <button key={row.key} className={'redis-key ' + (value?.key === row.key ? 'selected' : '')} onClick={() => showKey(row.key)}>
+              <span className="grow"><b>{row.key}</b><small>{row.kind}</small></span>
+              <span className="ttl">{row.ttl_ms === -1 ? '永久' : row.ttl_ms === -2 ? '不存在' : Math.ceil(row.ttl_ms / 1000) + ' 秒'}</span>
+            </button>
+          ))}
+          {!!cursor && <button className="secondary more" disabled={loadingMore} onClick={() => scan(false)}>{loadingMore ? '加载中…' : '加载下一页'}</button>}
+        </section>
+        <section className="redis-detail" aria-label="Redis 键详情">
+          {value ? (
+            <>
+              <div className="redis-detail-head"><div><h3>{value.key}</h3><span className="note">{value.kind} · {value.ttl_ms === -1 ? '永久' : value.ttl_ms + ' ms'}</span></div><button className="danger" onClick={removeKey}>删除键</button></div>
+              <label className="pair redis-ttl"><span>TTL（秒，-1 永久）</span><input type="number" min={-1} value={ttl} onChange={(e) => setTtl(e.target.value)} /><button onClick={updateTtl}>修改 TTL</button></label>
+              <pre className="redis-value">{value.value || '(空值)'}</pre>
+              {value.truncated && <button className="secondary" onClick={() => showKey(value.key, value.cursor)}>继续加载值</button>}
+            </>
+          ) : <div className="empty">选择一个键查看值、类型和 TTL</div>}
+          <div className="redis-command">
+            <h3>Redis 命令</h3>
+            <div className="pair"><input value={command} onChange={(e) => setCommand(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') runCommand() }} placeholder="只读命令优先，例如 PING、GET key" /><button className="primary" disabled={busy} onClick={runCommand}>执行</button></div>
+            {reply && <pre className="redis-value command-output">{reply}</pre>}
+            <p className="note">FLUSHALL、FLUSHDB、SHUTDOWN、CONFIG、KEYS 等危险命令会被拦截。</p>
+          </div>
+        </section>
+      </div>
     </div>
   )
 }

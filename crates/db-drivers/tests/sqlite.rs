@@ -11,6 +11,8 @@ fn with_db() -> (tempfile::TempDir, Profile) {
         user: "".into(),
         database: dir.path().join("test.db").to_str().unwrap().into(),
         tls: false,
+            db_index: 0,
+            timeout_ms: 0,
     };
     (dir, profile)
 }

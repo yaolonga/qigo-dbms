@@ -3,6 +3,7 @@ mod ddl;
 mod dialect;
 mod meta_cache;
 mod metadata;
+mod redis;
 mod registry;
 mod sql;
 
@@ -10,6 +11,8 @@ pub use ddl::{DdlColumn, DdlDefault, DdlType};
 pub use dialect::{DatabaseKind, Dialect, Protocol};
 pub use meta_cache::{MetaCache, MetaCacheStats};
 pub use metadata::MetadataSql;
+pub use redis::{dangerous_redis_command, is_read_only_redis_command, pack_resp_command,
+    parse_redis_command, parse_resp_value, RespValue};
 pub use registry::*;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,7 @@ pub enum Driver {
     Mysql,
     Postgres,
     Sqlite,
+    Redis,
 }
 
 /// Only non-secret fields belong in the serialized profile.
@@ -37,6 +41,16 @@ pub struct Profile {
     /// SQLite file path, otherwise the initial database (optional).
     pub database: String,
     pub tls: bool,
+    /// Redis logical database number. Ignored by SQL drivers.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub db_index: u32,
+    /// Redis connect and command timeout in milliseconds. Zero uses the default.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub timeout_ms: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl Profile {
@@ -50,8 +64,13 @@ impl Profile {
             }
         } else if self.host.contains(['@', '/']) {
             return Err("主机仅填写地址，账号和密码请单独填写".into());
-        } else if self.host.trim().is_empty() || self.port == 0 || self.user.trim().is_empty() {
-            return Err("主机、端口和用户名不能为空".into());
+        } else if self.host.trim().is_empty() || self.port == 0 {
+            return Err("主机和端口不能为空".into());
+        } else if self.driver != Driver::Redis && self.user.trim().is_empty() {
+            return Err("用户名不能为空".into());
+        }
+        if self.driver == Driver::Redis && self.timeout_ms > 120_000 {
+            return Err("Redis 超时不能超过 120000 毫秒".into());
         }
         Ok(())
     }
@@ -117,6 +136,19 @@ pub enum Request {
     Browse { table: Table, page: u32, size: u32 },
     Update { table: Table, edit: Edit },
     Query { sql: String },
+    RedisScan {
+        cursor: u64,
+        pattern: String,
+        count: u32,
+    },
+    RedisGetKey {
+        key: String,
+        cursor: u64,
+        limit: u32,
+    },
+    RedisDeleteKey { key: String },
+    RedisExpireKey { key: String, ttl_seconds: i64 },
+    RedisCommand { command: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +159,38 @@ pub enum Response {
     Structure(Structure),
     Grid(Grid),
     Updated,
+    RedisKeys(RedisKeyPage),
+    RedisValue(RedisValue),
+    RedisReply(RedisReply),
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RedisKey {
+    pub key: String,
+    pub kind: String,
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RedisKeyPage {
+    pub cursor: u64,
+    pub keys: Vec<RedisKey>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RedisValue {
+    pub key: String,
+    pub kind: String,
+    pub ttl_ms: i64,
+    pub value: String,
+    pub cursor: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RedisReply {
+    pub output: String,
+    pub truncated: bool,
 }
 
 #[cfg(test)]

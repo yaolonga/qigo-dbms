@@ -234,6 +234,8 @@ fn registry_edit_delete_and_id_reuse_with_explicit_invalidation() {
         user: "example".into(),
         database: "shop".into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let id = "demo";
     registry.save(profile.clone(), None).unwrap();

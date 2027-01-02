@@ -16,7 +16,7 @@ import {
 } from './model'
 import { Sidebar, useCatalog } from './Sidebar'
 import { Header, ProfileModal, type LogEntry } from './ui'
-import { QueryPanel, TablePanel, type Cursor } from './Workspace'
+import { QueryPanel, RedisPanel, TablePanel, type Cursor } from './Workspace'
 import './style.css'
 
 const tableTab = (target: Target, table: Relation): Tab => ({
@@ -93,6 +93,10 @@ function App() {
   }
   function pick(scope: Scope) {
     select(scope)
+    if (!scope.table && profiles.find((p) => p.id === scope.id)?.driver === 'redis') {
+      setTabs([])
+      activate('')
+    }
     if (scope.table) show(tableTab(scope, scope.table))
   }
   function newQuery(entry?: LogEntry) {
@@ -228,7 +232,9 @@ function App() {
               )}
             </div>
           ))}
-          {!current && !loading && (
+          {!current && !loading && profile?.driver === 'redis' && target ? (
+            <RedisPanel target={{ id: target.id, database: target.database }} />
+          ) : !current && !loading && (
             <div className="welcome">
               <img src="/mark.svg" alt="" />
               <h1>栖构数据库</h1>

@@ -15,6 +15,8 @@ fn check(user: &str, configured: &str, selected: &str, expected: &str) {
         user: user.into(),
         database: configured.into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let password = ["fake", "-only", "-口令"].concat();
     let message = db_drivers::run(&profile, Some(&password), selected, Request::Tables)

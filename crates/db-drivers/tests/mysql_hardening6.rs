@@ -16,6 +16,8 @@ fn profile() -> Profile {
         user: "读者@租户#集群".into(),
         database: "默认库".into(),
         tls: true,
+            db_index: 0,
+            timeout_ms: 0,
     }
 }
 

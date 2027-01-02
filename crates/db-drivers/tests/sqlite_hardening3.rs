@@ -20,6 +20,8 @@ impl Db {
             user: String::new(),
             database: path.to_str().unwrap().into(),
             tls: false,
+            db_index: 0,
+            timeout_ms: 0,
         };
         Self { dir, profile }
     }

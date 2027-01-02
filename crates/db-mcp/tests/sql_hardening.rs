@@ -46,6 +46,8 @@ fn check(driver: Driver, sql: &str, read_only: &str, read_write: &str) {
         user: "fixture".into(),
         database: "example.db".into(),
         tls: false,
+            db_index: 0,
+            timeout_ms: 0,
     };
     let init = json!({
         "jsonrpc":"2.0", "id":1, "method":"initialize",

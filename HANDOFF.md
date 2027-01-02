@@ -1,4 +1,23 @@
-# 栖构数据库 v1 后续 · Session 30 第四十五轮四项整合交接 · 2026-12-30
+# 栖构数据库 v1 后续 · Redis 连接交接 · 2027-01-02
+
+## Redis 连接
+
+- 桌面端已接入 Redis 驱动。中文连接窗口可配置主机、端口、用户名、密码、数据库索引、TLS 和超时。密码只保留在当前进程的内存中，不落盘。
+- 中文面板用 `SCAN` 按模式分页浏览键，显示键值、类型和 TTL。删除键、修改 TTL 需要确认。命令输入支持引号和转义，驱动会拦截 `FLUSHALL`、`FLUSHDB`、`SHUTDOWN`、`CONFIG`、`KEYS` 等危险命令。浏览器 demo 使用独立的假数据。
+- `db-mcp` 新增 `list_keys`、`get_key`、`delete_key`、`expire_key`、`run_redis_command` 五个 Redis 工具。独立程序默认使用 `Disconnected`，真实请求需要宿主接入执行器。
+
+## 验证与下一步
+
+| 检查 | 结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | 上一会话运行，本次核对本地日志，**1472 项通过、0 项失败、2 项忽略**。 |
+| `npm run build` | 本次使用 Node.js 22.14.0，`tsc --noEmit` 和 Vite 7.3.8 生产构建均通过。 |
+
+**尚未验证真实 Redis 服务器和原生桌面端。** 下一步可在原生桌面端连接测试用 Redis 实例，用临时键核对分页、类型、TTL 修改和删除，再验证危险命令拦截。
+
+---
+
+## 历史交接 · Session 30 第四十五轮四项整合 · 2026-12-30
 
 ## 一、目标与验收
 

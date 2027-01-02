@@ -1,6 +1,16 @@
 # 栖构数据库 · qigo-dbms
 
-面向栖构工作台的中文数据库管理工具。桌面端使用 Tauri 2 和 Rust 驱动，浏览器端使用内存示例库。左侧展开连接、数据库、表和视图，在顶部标签之间切换，底部查看当前连接、库和编辑器位置。支持深海蓝、曜石黑、晴空白、竹青绿，主题选择保存在本机。
+面向栖构工作台的中文数据库管理工具。桌面端使用 Tauri 2 和 Rust 驱动，浏览器端使用内存示例库。左侧展开连接、数据库、表和视图，在顶部标签之间切换，底部查看当前连接、库和编辑器位置。支持 MySQL、PostgreSQL、SQLite 和 Redis，提供深海蓝、曜石黑、晴空白、竹青绿四套主题。
+
+## Redis 连接 · 2027-01-02
+
+在「新建连接」中选择 Redis，填写主机、端口、数据库索引，按需设置用户名、密码、TLS 和连接超时。桌面端只在当前会话的内存中保留密码，密码不落盘。浏览器 demo 使用假数据，不连接真实服务器。
+
+- 中文「Redis 键浏览」面板通过 `SCAN` 分页查找键，可按模式筛选，查看键值、类型和剩余生存时间（TTL）。删除键和修改 TTL 前会要求确认。TTL 以毫秒显示，修改时输入秒数，`-1` 表示永久保留。
+- 「Redis 命令」可执行 `PING`、`GET` 等命令。驱动会拦截 `FLUSHALL`、`FLUSHDB`、`SHUTDOWN`、`CONFIG`、`KEYS` 等危险命令。
+- `db-mcp` 新增五个 Redis 工具，分别为 `list_keys`、`get_key`、`delete_key`、`expire_key` 和 `run_redis_command`。访问真实服务器需要宿主接入执行器。
+
+**验证结果**　`CARGO_BUILD_JOBS=1 cargo test --workspace` 共 **1472 项通过、0 项失败、2 项忽略**。`npm run build` 通过（TypeScript 类型检查和 Vite 生产构建）。真实 Redis 服务器和原生桌面端尚未验证。
 
 ## 快速体验
 
@@ -15,7 +25,7 @@ npm run dev
 
 浏览器打开 <http://127.0.0.1:1420>。初次进入自动展示订单查询。点击左边的 `orders`，翻页后双击客户名、城市等字段修改，确认后刷新或重新运行查询可看到新值。点「表结构」查看列和索引。
 
-浏览器中的 MySQL、PostgreSQL、SQLite 名称用于演示连接管理。实际 SQL 由 Web Worker 内的 sql.js 执行，使用 SQLite 语法。配置写入 localStorage，密码被忽略。不同连接和数据库各有一份内存数据，刷新页面会重置数据。浏览器不会访问填写的服务器或 SQLite 文件。
+浏览器中的 MySQL、PostgreSQL、SQLite 和 Redis 名称用于演示连接管理。实际 SQL 由 Web Worker 内的 sql.js 执行，Redis 面板使用独立的假键和值。配置写入 localStorage，密码被忽略。不同连接和数据库各有一份内存数据，刷新页面会重置数据。浏览器不会访问填写的服务器或 SQLite 文件。
 
 ## 桌面端
 
@@ -31,17 +41,18 @@ npm run tauri -- build --debug --no-bundle
 npm run tauri -- build
 ```
 
-桌面端首次启动为空。点击「新建连接」后填写主机、端口、用户名、可选默认库，或输入 SQLite 文件完整路径。SQLite 会在已有目录中创建缺失的文件。MySQL 默认端口 3306，PostgreSQL 默认端口 5432。请求和配置都未指定库时，PostgreSQL 连接 `postgres`。新建网络连接默认启用 TLS 和证书验证。保存后尝试读取库表，失败时错误显示在树中，可通过连接右侧的「···」修改设置、重新输入密码或删除配置。删除连接保留数据库文件。
+桌面端首次启动为空。点击「新建连接」后填写主机、端口、用户名、可选默认库，或输入 SQLite 文件完整路径。Redis 连接可填写主机、端口、可选用户名和密码、数据库索引、TLS 与连接超时。Redis 默认端口为 6379，超时默认 8 秒且上限 120 秒。保存前可点击「测试连接」，测试不会写入配置。SQLite 会在已有目录中创建缺失的文件。MySQL 默认端口 3306，PostgreSQL 默认端口 5432。请求和配置都未指定库时，PostgreSQL 连接 `postgres`。新建网络连接默认启用 TLS 和证书验证。保存后尝试读取库表，失败时错误显示在树中，可通过连接右侧的「···」修改设置、重新输入密码或删除配置。删除连接保留数据库文件。
 
 ### 数据与密码
 
 桌面配置位于 Tauri 的 `app_config_dir()/connections.json`，Linux 通常为 `~/.config/dev.qigo.dbms/connections.json`。主机、用户名等普通信息为明文。文件不存在时连接列表为空。已有文件必须是完整的 JSON 数组。任一记录无效、已知字段重复或解码后 ID 重复，注册表都会拒绝整份文件并保留原件。连接对象直接含 `password` 键也会被拒绝，即使值为 `null`。键名按 JSON 解码后去掉首尾空白、忽略 ASCII 大小写来检查。其他未知扩展字段忽略。
 
-**旧配置打不开时，先检查主机与端口。** `Profile.driver` 只接受 `mysql`、`postgres`、`sqlite`，不会把国产数据库标识自动转换为兼容驱动。打开、保存和更新均执行相同的校验。
+**旧配置打不开时，先检查主机与端口。** `Profile.driver` 接受 `mysql`、`postgres`、`sqlite` 和 `redis`，不会把国产数据库标识自动转换为兼容驱动。打开、保存和更新均执行相同的校验。
 
 | 驱动 | 主机与端口规则 |
 | --- | --- |
 | MySQL、PostgreSQL | 主机只填一个地址，端口另填 1–65535 的 JSON 整数。允许本地别名、域名末尾单点、裸 IPv6 或带方括号的 IPv6，作用域标识须非空。拒绝夹带端口、空白、控制字符、连接串分隔符、空域名段及畸形 IP。四段纯十进制地址按 IPv4 校验，拒绝越界和多位前导零。地址原样保存，不查 DNS。 |
+| Redis | 主机只填地址，端口为 1–65535。数据库索引为非负整数，超时为 0 或不超过 120000 毫秒。TLS 使用 `rediss`，密码只存在当前进程的会话密钥存储中。 |
 | SQLite | 沿用文件路径规则，允许空主机和 0–65535 的整数端口。 |
 
 - ID 和显示名不能是空串或全空白。ID 区分大小写，显示名可以重复。桌面端用互斥锁共享一个 `db_core::Registry`，新增和编辑都调用 `save`，新 ID 追加、已有 ID 原位替换。库另提供 `update`，ID 已删除时返回「连接不存在」。桌面编辑尚未切换到该接口，多个实例同时写同一文件也没有冲突检测。
@@ -59,7 +70,14 @@ npm run tauri -- build
 | SQL | 多标签、语法高亮、按方言格式化选区或全文、拖动分隔条。Ctrl / ⌘ + Enter 运行选区或全文，显示结果、错误、耗时和影响行数。一次建议执行一条语句，原生 SQLite 要求单条，其他驱动多结果仅展示最后一组。 |
 | 结果 | 查询结果只读，最多保留 1,000 行，超过会提示。行数上限不能保证降低服务器的执行开销。支持列头排序、筛选、列统计、复制单元格或整行、导出 CSV。 |
 | 表结构 | 查看字段名、类型、可空性、主键次序、索引名、唯一性、字段或定义。 |
+| Redis | 使用 `SCAN` 分页浏览键，支持按模式筛选、查看类型和 TTL。可分页查看值、删除键、修改 TTL 和执行命令。驱动会拦截危险命令。 |
 | 查询历史 | 当前窗口保留最近 50 条，可按 SQL 或当前连接名做大小写不敏感的字面搜索，再筛选成功或失败，并按最近执行、时刻或耗时稳定排序。点击记录会在原连接和数据库下新建查询标签，关闭弹窗后筛选和排序重置。 |
+
+### Redis 连接与操作
+
+Redis 使用独立的同步驱动和连接池。连接地址由主机、端口、TLS 和数据库索引组成，密码不会写入 `connections.json`。连接测试和实际请求都使用同一套超时校验，错误只返回固定的中文提示。
+
+Redis 面板使用 `SCAN`，不会执行 `KEYS`。键列表按游标分页并返回类型和毫秒 TTL。字符串、哈希、列表、集合和有序集合按页读取，单次展示最多 64 KiB，超出时可继续加载。删除键和修改 TTL 会弹出危险操作确认。命令输入支持引号和转义，`FLUSHALL`、`FLUSHDB`、`SHUTDOWN`、`CONFIG`、`KEYS`、脚本执行、跨库切换等危险命令在驱动层拦截。
 
 ### MySQL 与 PostgreSQL 的连接和错误
 
@@ -240,15 +258,15 @@ MySQL 和 PostgreSQL 在未保留的行中发现上述错误，整个查询仍�
 根 Cargo 工作区含 `db-core`、`db-drivers`、`db-io` 和 `db-mcp`，共用根目录的 `Cargo.lock` 和开发构建配置。`src-tauri` 保持独立。
 
 - `crates/db-core` 独立 Rust crate，提供 Profile、Registry、SecretStore、Request、Response、表结构、主键更新和方言分页 SQL。建表 DDL 生成器和 `MetaCache` 目前仅提供库接口。使用有序行数组并区分文本和 NULL，保留重名列和 64 位整数精度。
-- `crates/db-drivers` 对外提供同步入口 `db_drivers::run` 和进程内会话池。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
+- `crates/db-drivers` 对外提供同步入口 `db_drivers::run` 和进程内会话池。MySQL 使用 `mysql`，PostgreSQL 使用 `tokio-postgres` 的文本协议和类型推断，SQLite 使用内置 SQLite 的 `rusqlite`，Redis 使用 `redis` 的 RESP 客户端。网络驱动使用 native-tls，Linux 构建需要 OpenSSL 开发包。
 - `crates/db-io` 提供按行导入导出和结构元数据转换，仅依赖标准库。xlsx 导入需先缓存有大小上限的 ZIP。
 - `crates/db-mcp` 提供 MCP 服务库和 stdio 程序，复用 `db-core` 的连接快照、请求与结果类型。
-- `src-tauri` 独立 Cargo 工程，管理应用配置目录、会话和四个 IPC 命令。数据库请求在阻塞线程运行，读取配置后释放注册表锁。根工作区无需桌面依赖，可直接嵌入 qigo 或单独测试。
+- `src-tauri` 独立 Cargo 工程，管理应用配置目录、会话和五个 IPC 命令。数据库请求在阻塞线程运行，读取配置后释放注册表锁。根工作区无需桌面依赖，可直接嵌入 qigo 或单独测试。
 - `src` 为 React 19、TypeScript、Vite 7 和 CodeMirror 6 前端。`Sidebar.tsx` 调用 `connectionSearch.ts` 搜索连接树，再用 `connectionSummary.ts` 将搜索结果与汇总清单取交集。查询和表标签在 `Workspace.tsx`，编辑器按需加载 `sqlFormat.ts`。查询历史筛选在 `historyFilter.ts` 与 `ui.tsx`。`Grid.tsx` 调用 `gridStats.ts` 统计与复制，调用 `virtualGrid.ts` 计算虚拟窗口。桌面 IPC 和演示 Worker 共用 `model.ts`、`api.ts` 的请求模型。
 
 ## 数据库方言策略
 
-`db-core` 已实现 `DatabaseKind::dialect()`，返回可复用的 `&dyn Dialect`。它提供协议族、建议端口、分页、标识符引用、元数据模板和类型映射说明。**桌面端仍只接入 MySQL、PostgreSQL 和 SQLite**。`Profile.driver` 继续使用原来的三种 `Driver`，保存的连接和端口保持不变。国产库暂未接入连接窗口、认证或结果解码。
+`db-core` 已实现 `DatabaseKind::dialect()`，返回可复用的 `&dyn Dialect`。它提供协议族、建议端口、分页、标识符引用、元数据模板和类型映射说明。桌面端接入 MySQL、PostgreSQL、SQLite 和 Redis。Redis 不使用 SQL 方言，面板通过独立请求模型浏览键和值。国产库暂未接入连接窗口、认证或结果解码。
 
 | 数据库 | 种类标识 | 协议或运行方式 | 默认端口 | 标识符引用 |
 | --- | --- | --- | ---: | --- |
@@ -414,7 +432,7 @@ PostgreSQL 驱动在准备固定目录语句后、绑定前核对参数个数和
 
 ## MCP 服务
 
-MCP 尚未接入真实数据库驱动。构建后运行 `target/debug/db-mcp`，每行收发一条 JSON-RPC 2.0 消息。先发 `initialize`，再发不带 ID 的 `notifications/initialized`，随后用 `tools/list` 发现工具。stdout 仅写响应，stderr 单独写审计。握手示例及参数见 [MCP 接口说明](docs/parallel/db-mcp.md)。
+构建后运行 `target/debug/db-mcp`，每行收发一条 JSON-RPC 2.0 消息。先发 `initialize`，再发不带 ID 的 `notifications/initialized`，随后用 `tools/list` 发现工具。stdout 仅写响应，stderr 单独写审计。握手示例及参数见 [MCP 接口说明](docs/parallel/db-mcp.md)。默认独立程序仍使用无连接的 `Disconnected` 执行器，宿主接入真实执行器后可使用 Redis 工具。
 
 | 工具 | `arguments` 必填字段 | 行为与可选字段 |
 | --- | --- | --- |
@@ -422,6 +440,11 @@ MCP 尚未接入真实数据库驱动。构建后运行 `target/debug/db-mcp`，
 | `list_tables` | `connection_id` | 列出默认库的表和视图，不能另传库名。 |
 | `describe_table` | `connection_id`、`table` | 查看列和索引。PostgreSQL 另需非空 `schema`，MySQL 和 SQLite 只能省略或传空串。`view` 为布尔值，默认 `false`。 |
 | `run_query` | `connection_id`、`sql` | 检查单条 SQL。原文含首尾空白最多 65,536 个 UTF-8 字节，拒绝全空白或含 NUL 的文本。 |
+| `list_keys` | `connection_id` | Redis `SCAN` 分页，支持 `cursor`、`pattern` 和 `count`，返回键类型与 TTL。 |
+| `get_key` | `connection_id`、`key` | 分页读取 Redis 键值，支持 `cursor` 和 `limit`，不执行 `KEYS`。 |
+| `delete_key` | `connection_id`、`key` | 读写授权下删除单个键。只读授权拒绝。 |
+| `expire_key` | `connection_id`、`key`、`ttl_seconds` | 读写授权下设置 TTL，`-1` 表示取消过期。 |
+| `run_redis_command` | `connection_id`、`command` | 使用 Redis 命令策略执行。危险命令拦截，只读授权仅允许只读白名单。 |
 
 **独立程序没有连接和授权，不读取桌面配置，不打开数据库。** `list_connections` 返回 `[]`，其余工具通过通用参数校验后均返回 `unauthorized`。宿主需实现 `Executor` 并显式授权，默认权限为只读。工具层每次调用先刷新授权，发现连接消失或快照不符即撤权。宿主还需在编辑或删除时调用 `Server::revoke(id)`，包括只改密码或两次检查之间改回原值的情况。
 
@@ -733,7 +756,7 @@ registry.register_exporter("xml", Xml::named());
 
 达到行数上限后，CSV 停在记录末尾，JSON 和 SQL 在下一分隔符之前停止，XML 保留未读后缀。xlsx 此时已检查 ZIP、共享字符串表及工作表的 UTF-8 编码，但不再解析后续行。例如 `Some(1)` 会跳过后续行中越界的共享字符串索引、错误的类型、公式或缓存。需要检查完整输入时使用 `None`。后续错误不会撤回已交付的行和已写出的字节。调用方需负责事务、检查输出刷新结果并清理失败文件。
 
-## 第四十五轮四项整合验证 · 2026-12-30
+## 第四十五轮四项整合验证 · 2026-12-30（历史结果）
 
 Session 30 在 `main@bdd7700` 核对 `db-io` 的第七轮加固，新增 **47 项集成测试**。注册方式、默认限额和界面范围不变。
 

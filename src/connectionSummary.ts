@@ -22,7 +22,7 @@ function issuesFor(p: Connection, kind: Kind) {
   } else {
     if (!p.host?.trim() || /[@/]/.test(p.host)) issues.push('主机')
     if (!Number.isInteger(p.port) || p.port < 1 || p.port > 65535) issues.push('端口')
-    if (!p.user?.trim()) issues.push('用户名')
+    if (kind !== 'redis' && !p.user?.trim()) issues.push('用户名')
   }
   return issues
 }
