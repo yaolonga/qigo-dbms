@@ -3,6 +3,7 @@ members = [
     "crates/db-core",
     "crates/db-drivers",
     "crates/db-io",
+    "crates/db-transfer",
     "crates/db-mcp",
 ]
 exclude = ["src-tauri"]
@@ -10,3 +11,10 @@ resolver = "2"
 
 [profile.dev]
 debug = 0
+
+[profile.demo]
+inherits = "release"
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

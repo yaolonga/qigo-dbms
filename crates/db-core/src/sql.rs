@@ -241,8 +241,23 @@ impl Driver {
     /// # Ok::<(), String>(())
     /// ```
     pub fn split_statements(self, sql: &str) -> Result<Vec<&str>> {
+        self.split_statements_limited(sql, usize::MAX)
+    }
+
+    /// Bound memory for a file containing many tiny statements.
+    pub fn split_statements_limited(self, sql: &str, limit: usize) -> Result<Vec<&str>> {
         let mut statements = Vec::new();
-        self.scan_sql(sql, |part| statements.push(part))?;
+        let mut exceeded = false;
+        self.scan_sql(sql, |part| {
+            if statements.len() < limit {
+                statements.push(part);
+            } else {
+                exceeded = true;
+            }
+        })?;
+        if exceeded {
+            return Err(format!("SQL 脚本不能超过 {limit} 条语句"));
+        }
         Ok(statements)
     }
 
@@ -400,7 +415,7 @@ impl Driver {
                 Self::Mysql => Cow::Owned(column.name.to_lowercase()),
                 Self::Sqlite => Cow::Owned(column.name.to_ascii_lowercase()),
                 Self::Postgres => Cow::Borrowed(column.name.as_str()),
-                Self::Redis => Cow::Borrowed(column.name.as_str()),
+                Self::Redis | Self::Mongodb => Cow::Borrowed(column.name.as_str()),
             };
             if !seen.insert(identity) {
                 return Err("表结构包含重复列名，无法编辑".into());

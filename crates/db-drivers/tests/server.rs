@@ -23,8 +23,10 @@ fn exercise(driver: Driver, user: &str, initial: &str, port_env: &str) {
         user: user.into(),
         database: initial.into(),
         tls: false,
-            db_index: 0,
-            timeout_ms: 0,
+        auth_source: String::new(),
+        db_index: 0,
+        redis: Default::default(),
+        timeout_ms: 0,
     };
     let name = format!("qigo_test_{}", std::process::id());
     let run = |db: &str, r| db_drivers::run(&p, None, db, r).unwrap();
@@ -73,5 +75,87 @@ fn exercise(driver: Driver, user: &str, initial: &str, port_env: &str) {
         );
     }
     assert_eq!(browse().rows[0][1..], [Some("8.50".into()), None]);
-    run(initial, query(&format!("DROP DATABASE {name}")));
+    // Exercise the same cursor, parameter binding, savepoints and DDL that
+    // the desktop wizard uses. The database is unique to this test process.
+    use db_transfer::{ExportPlan, Format, ImportPlan};
+    let mut plan = ImportPlan {
+        format: Format::Csv,
+        table: Some(t.clone()),
+        mapping: vec![Some("note".into()), Some("id".into())],
+        skip: true,
+        confirmed: false,
+    };
+    let mut input = &b"note,id\nO'Brien\\;x,2\nduplicate,2\nlast,3"[..];
+    let report = db_drivers::transfer::import(&p, None, &name, &plan, &mut input, |_| {}).unwrap();
+    assert_eq!((report.rows, report.skipped), (2, 1));
+    let dump = ExportPlan {
+        format: Format::Sql,
+        tables: vec![t.clone()],
+        limit: 100,
+        batch: 2,
+        ddl: true,
+        data: true,
+    };
+    run(
+        &name,
+        query("ALTER TABLE sample ADD COLUMN twice BIGINT GENERATED ALWAYS AS (id*2) STORED"),
+    );
+    let mut bytes = vec![];
+    let report = db_drivers::transfer::export(&p, None, &name, &dump, &mut bytes, |_| {}).unwrap();
+    assert_eq!(report.rows, 3);
+    run(&name, query("DROP TABLE sample"));
+    plan.format = Format::Sql;
+    plan.confirmed = true;
+    db_drivers::transfer::import(&p, None, &name, &plan, &mut bytes.as_slice(), |_| {}).unwrap();
+    let rows = browse();
+    assert_eq!(rows.total, Some(3));
+    assert_eq!(rows.rows[0][2].as_deref(), Some("O'Brien\\;x"));
+    assert_eq!(rows.rows[0][3].as_deref(), Some("4"));
+    assert_eq!(rows.rows[2][1].as_deref(), Some("8.50"));
+    run(
+        &name,
+        query("CREATE TABLE child (child_id BIGINT PRIMARY KEY, parent_id BIGINT,
+               FOREIGN KEY(parent_id) REFERENCES sample(id))"),
+    );
+    let Response::Grid(keys) = run(&name, Request::ForeignKeys { offset: 0 }) else {
+        panic!()
+    };
+    let schema = t.schema.as_str();
+    let key = &keys.rows[0];
+    assert_eq!(key[0].as_deref(), Some(schema));
+    assert_eq!(key[1].as_deref(), Some("child"));
+    assert_eq!(key[3].as_deref(), Some("parent_id"));
+    assert_eq!(key[4].as_deref(), Some(schema));
+    assert_eq!(key[5].as_deref(), Some("sample"));
+    assert_eq!(key[6].as_deref(), Some("id"));
+    assert_eq!(key[7].as_deref(), Some("0"));
+    run(
+        &name,
+        query("CREATE UNIQUE INDEX child_parent ON child(parent_id)"),
+    );
+    let Response::Grid(keys) = run(&name, Request::ForeignKeys { offset: 0 }) else {
+        panic!()
+    };
+    assert_eq!(keys.rows[0][7].as_deref(), Some("1"));
+    run(&name, query("INSERT INTO child VALUES (1,2)"));
+    let select = serde_json::json!({
+        "kind":"runSelect", "plan":{
+            "from":t, "limit":10,
+            "columns":[{"field":{"table":0,"name":"id"}},{"field":{"table":1,"name":"child_id"}}],
+            "joins":[{"table":{"schema":schema,"name":"child","view":false},"left":false,
+                "on":[{"source":{"table":0,"name":"id"},"column":"parent_id"}]}],
+            "groups":[{"any":false,"rules":[{"field":{"table":0,"name":"note"},"op":"eq","value":"O'Brien\\;x"},
+                {"field":{"table":1,"name":"child_id"},"op":"ge","value":"1"}]}]
+        }
+    });
+    let Response::Grid(data) = run(&name, serde_json::from_value(select).unwrap()) else {
+        panic!()
+    };
+    assert_eq!(data.rows, vec![vec![Some("2".into()), Some("1".into())]]);
+    let force = if driver == Driver::Postgres {
+        " WITH (FORCE)"
+    } else {
+        ""
+    };
+    run(initial, query(&format!("DROP DATABASE {name}{force}")));
 }

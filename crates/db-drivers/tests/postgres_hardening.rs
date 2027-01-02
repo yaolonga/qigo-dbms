@@ -14,7 +14,9 @@ fn profile(host: &str, port: u16) -> Profile {
         user: "tester".into(),
         database: String::new(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }

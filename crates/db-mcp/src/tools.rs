@@ -1,6 +1,7 @@
 use crate::{rpc::RpcError, sql, Access, Executor, Server};
 use db_core::{
     dangerous_redis_command, is_read_only_redis_command, parse_redis_command, Driver,
+    MongoDenial, MongoOperation, MONGO_MAX_PAGE,
     RedisKeyPage, RedisReply, RedisValue, Request, Response, Table, MAX_ROWS,
 };
 use serde::Serialize;
@@ -64,12 +65,20 @@ enum Tool {
     DeleteKey,
     ExpireKey,
     RunRedisCommand,
+    ListDatabases,
+    ListCollections,
+    CollectionStats,
+    ListIndexes,
+    FindDocuments,
+    Aggregate,
 }
 
 impl Tool {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 15] = [
         Self::ListConnections, Self::ListTables, Self::DescribeTable, Self::RunQuery,
         Self::ListKeys, Self::GetKey, Self::DeleteKey, Self::ExpireKey, Self::RunRedisCommand,
+        Self::ListDatabases, Self::ListCollections, Self::CollectionStats,
+        Self::ListIndexes, Self::FindDocuments, Self::Aggregate,
     ];
 
     fn name(self) -> &'static str {
@@ -83,6 +92,12 @@ impl Tool {
             Self::DeleteKey => "delete_key",
             Self::ExpireKey => "expire_key",
             Self::RunRedisCommand => "run_redis_command",
+            Self::ListDatabases => "list_databases",
+            Self::ListCollections => "list_collections",
+            Self::CollectionStats => "collection_stats",
+            Self::ListIndexes => "list_indexes",
+            Self::FindDocuments => "find_documents",
+            Self::Aggregate => "aggregate",
         }
     }
 
@@ -100,7 +115,36 @@ impl Tool {
             properties["connection_id"] = name("list_connections 返回的已授权连接 ID");
             required.push("connection_id");
         }
+        if matches!(self, Self::ListCollections | Self::CollectionStats | Self::ListIndexes
+            | Self::FindDocuments | Self::Aggregate)
+        {
+            properties["database"] = name("MongoDB 数据库名");
+            required.push("database");
+            if !matches!(self, Self::ListCollections) {
+                properties["collection"] = name("MongoDB 集合名");
+                required.push("collection");
+            }
+        }
+        if matches!(self, Self::FindDocuments | Self::Aggregate) {
+            properties["skip"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,"default":0,"description":"跳过的结果数"});
+            properties["limit"] = json!({"type":"integer","minimum":1,"maximum":MONGO_MAX_PAGE,"default":50,"description":"每页文档数"});
+        }
         let usage = match self {
+            Self::ListDatabases => "列出此 MongoDB 连接可访问的数据库",
+            Self::ListCollections => "列出 MongoDB 集合和可用的统计信息",
+            Self::CollectionStats => "读取 MongoDB 集合的文档数、数据和索引大小",
+            Self::ListIndexes => "查看 MongoDB 索引键、唯一性和 TTL",
+            Self::FindDocuments => {
+                properties["filter"] = json!({"type":"object","default":{},"description":"MongoDB 扩展 JSON 过滤条件"});
+                properties["sort"] = json!({"type":"object","default":{},"additionalProperties":{"enum":[1,-1]},"description":"排序字段与方向，1 升序、-1 降序"});
+                properties["projection"] = json!({"type":"object","default":{},"description":"字段投影"});
+                "只读分页查询 MongoDB 文档，大文档会截断"
+            }
+            Self::Aggregate => {
+                properties["pipeline"] = json!({"type":"array","maxItems":998,"items":{"type":"object","minProperties":1,"maxProperties":1},"description":"只读 MongoDB 聚合管道，禁用 $out、$merge 和服务器脚本"});
+                required.push("pipeline");
+                "按管道顺序执行 MongoDB 聚合并分页返回结果"
+            }
             Self::ListConnections => "列出当前已授权连接和权限，无需参数，可省略 arguments 或传空对象",
             Self::ListTables => "列出已授权连接默认数据库中的表和视图",
             Self::DescribeTable => {
@@ -125,14 +169,14 @@ impl Tool {
                 "按连接权限执行单条查询或受限写入"
             }
             Self::ListKeys => {
-                properties["cursor"] = json!({"type":"integer", "minimum":0, "description":"SCAN 游标，默认从 0 开始"});
+                properties["cursor"] = json!({"oneOf":[{"type":"integer","minimum":0},{"type":"string","maxLength":300}], "description":"原样传回上一页的 SCAN 游标，默认从 0 开始"});
                 properties["pattern"] = json!({"type":"string", "maxLength":512, "default":"*", "description":"Redis glob 搜索模式，默认匹配全部键"});
                 properties["count"] = json!({"type":"integer", "minimum":1, "maximum":200, "default":50, "description":"本页期望返回的键数量"});
-                "使用 SCAN 分页列出 Redis 键，并返回类型和 TTL"
+                "使用 SCAN 跨主节点分页列出 Redis 键、节点、类型和 TTL"
             }
             Self::GetKey => {
                 properties["key"] = name("Redis 键");
-                properties["cursor"] = json!({"type":"integer", "minimum":0, "description":"值的分页游标，默认从 0 开始"});
+                properties["cursor"] = json!({"oneOf":[{"type":"integer","minimum":0},{"type":"string","pattern":"^[0-9]+$","maxLength":20}], "description":"原样传回值的分页游标，默认从 0 开始"});
                 properties["limit"] = json!({"type":"integer", "minimum":1, "maximum":200, "default":50, "description":"本页期望返回的值数量"});
                 required.push("key");
                 "分页读取一个 Redis 键的值，不执行 KEYS"
@@ -229,6 +273,37 @@ fn parse_call(params: Value) -> Result<(Tool, Arguments), ParamError> {
 fn parse_request(tool: Tool, mut args: Arguments) -> Result<Option<(String, Request)>, ParamError> {
     let request = match tool {
         Tool::ListConnections => None,
+        Tool::ListDatabases => Some((take_name(&mut args, "connection_id")?, Request::Databases)),
+        Tool::ListCollections | Tool::CollectionStats | Tool::ListIndexes
+        | Tool::FindDocuments | Tool::Aggregate => {
+            let id = take_name(&mut args, "connection_id")?;
+            let database = take_name(&mut args, "database")?;
+            let operation = match tool {
+                Tool::ListCollections => MongoOperation::Collections,
+                Tool::CollectionStats => MongoOperation::Stats { collection: take_name(&mut args, "collection")? },
+                Tool::ListIndexes => MongoOperation::Indexes { collection: take_name(&mut args, "collection")? },
+                Tool::FindDocuments | Tool::Aggregate => {
+                    let collection = take_name(&mut args, "collection")?;
+                    let skip = u32::try_from(take_u64(&mut args, "skip", 0)?)
+                        .map_err(|_| ParamError::InvalidValue("skip"))?;
+                    let limit = u32::try_from(take_u64(&mut args, "limit", 50)?)
+                        .map_err(|_| ParamError::InvalidValue("limit"))?;
+                    if matches!(tool, Tool::FindDocuments) {
+                        MongoOperation::Find {
+                            collection, skip, limit,
+                            filter: args.remove("filter").unwrap_or_else(||json!({})),
+                            sort: args.remove("sort").unwrap_or_else(||json!({})),
+                            projection: args.remove("projection").unwrap_or_else(||json!({})),
+                        }
+                    } else {
+                        let pipeline = args.remove("pipeline").ok_or(ParamError::Missing("pipeline"))?;
+                        MongoOperation::Aggregate { collection, pipeline, skip, limit }
+                    }
+                }
+                _ => unreachable!(),
+            };
+            Some((id, Request::Mongo { database, operation }))
+        }
         Tool::ListTables => Some((take_name(&mut args, "connection_id")?, Request::Tables)),
         Tool::DescribeTable => {
             let id = take_name(&mut args, "connection_id")?;
@@ -262,7 +337,9 @@ fn parse_request(tool: Tool, mut args: Arguments) -> Result<Option<(String, Requ
         }
         Tool::ListKeys => {
             let id = take_name(&mut args, "connection_id")?;
-            let cursor = take_u64(&mut args, "cursor", 0)?;
+            let cursor: db_core::RedisCursor = serde_json::from_value(args.remove("cursor").unwrap_or(json!(0)))
+                .map_err(|_| ParamError::InvalidValue("cursor"))?;
+            cursor.parts().map_err(|_| ParamError::InvalidValue("cursor"))?;
             let pattern = take_optional_string(&mut args, "pattern", "*")?;
             if pattern.len() > 512 || pattern.contains(['\0', '\r', '\n']) {
                 return Err(ParamError::InvalidValue("pattern"));
@@ -273,7 +350,9 @@ fn parse_request(tool: Tool, mut args: Arguments) -> Result<Option<(String, Requ
         Tool::GetKey => {
             let id = take_name(&mut args, "connection_id")?;
             let key = take_name(&mut args, "key")?;
-            let cursor = take_u64(&mut args, "cursor", 0)?;
+            let cursor = serde_json::from_value::<db_core::RedisCursor>(args.remove("cursor").unwrap_or(json!(0)))
+                .map_err(|_| ParamError::InvalidValue("cursor"))?
+                .value_cursor().map_err(|_| ParamError::InvalidValue("cursor"))?;
             let limit = take_u64(&mut args, "limit", 50)?.clamp(1, 200) as u32;
             Some((id, Request::RedisGetKey { key, cursor, limit }))
         }
@@ -336,6 +415,7 @@ enum Failure {
     Denied(sql::Denial),
     Execution,
     Internal,
+    MongoDangerous,
     RedisDangerous,
     RedisReadOnly,
 }
@@ -353,6 +433,7 @@ impl Failure {
             Self::Denied(ReadOnly) => "read_only",
             Self::Execution => "execution_failed",
             Self::Internal => "internal_error",
+            Self::MongoDangerous => "dangerous_mongodb_operation",
             Self::RedisDangerous => "dangerous_redis_command",
             Self::RedisReadOnly => "read_only",
         }
@@ -522,7 +603,12 @@ impl<E: Executor, W: Write> Server<E, W> {
         };
         let grant = self.grants.get(&id).ok_or(Failure::Unauthorized)?;
         audit.connection_id = audit_connection_id(id);
+        let mongo = matches!(&request, Request::Databases | Request::Mongo { .. });
         audit.access = Some(grant.access);
+        if mongo != (grant.profile.driver == Driver::Mongodb) {
+            return Err(Failure::InvalidParams(ParamError::InvalidValue("connection_id")));
+        }
+        let mut page_limit = None;
         match &request {
             Request::Describe { table } => {
                 let needs_schema = grant.profile.driver == Driver::Postgres;
@@ -538,7 +624,16 @@ impl<E: Executor, W: Write> Server<E, W> {
                 sql::check(sql, grant.profile.driver, grant.access == Access::ReadOnly)
                     .map_err(Failure::Denied)?;
             }
-            Request::Tables => {}
+            Request::Tables | Request::Databases => {}
+            Request::Mongo { database, operation } => {
+                operation.validate(database).map_err(|reason| match reason {
+                    MongoDenial::Dangerous => Failure::MongoDangerous,
+                    MongoDenial::Invalid(field) => Failure::InvalidParams(ParamError::InvalidValue(field)),
+                })?;
+                if let MongoOperation::Find { limit, .. } | MongoOperation::Aggregate { limit, .. } = operation {
+                    page_limit = Some(*limit as usize);
+                }
+            }
             Request::RedisScan { .. }
             | Request::RedisGetKey { .. }
             | Request::RedisDeleteKey { .. }
@@ -573,6 +668,17 @@ impl<E: Executor, W: Write> Server<E, W> {
             .execute(&grant.profile, grant.access, request)
             .map_err(|_| Failure::Execution)?;
         match (tool, &mut response) {
+            (Tool::ListDatabases, Response::Databases(_))
+            | (Tool::ListCollections, Response::MongoCollections(_))
+            | (Tool::CollectionStats, Response::MongoStats(_))
+            | (Tool::ListIndexes, Response::MongoIndexes(_)) => {}
+            (Tool::FindDocuments | Tool::Aggregate, Response::MongoDocuments(page)) => {
+                let limit = page_limit.ok_or(Failure::Internal)?;
+                if page.documents.len() > limit {
+                    page.documents.truncate(limit);
+                    page.has_more = true;
+                }
+            }
             (Tool::ListTables, Response::Tables(_))
             | (Tool::DescribeTable, Response::Structure(_)) => {}
             (Tool::RunQuery, Response::Grid(grid)) => {

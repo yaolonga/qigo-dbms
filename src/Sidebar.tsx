@@ -11,6 +11,7 @@ import {
   Eye,
   Folder,
   FolderOpen,
+  Braces,
   History,
   KeyRound,
   LoaderCircle,
@@ -21,7 +22,7 @@ import {
   Table2,
   X,
 } from 'lucide-react'
-import { request } from './api'
+import { mongoRequest, request } from './api'
 import {
   connectionKinds,
   indexConnections,
@@ -50,21 +51,31 @@ import {
 } from './model'
 import { DriverIcon } from './ui'
 
-export function useCatalog() {
+export function useCatalog(profiles: Profile[]) {
   const [dbs, setDbs] = useState<Record<string, string[]>>({})
   const [tables, setTables] = useState<Record<string, Relation[]>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<Record<string, boolean>>({})
-  const tickets = useRef(new Map<string, symbol>())
+  const tickets = useRef(new Map<string, { id: string; pending: boolean }>())
   async function load(target: Target, child = false) {
     const key = child ? dbKey(target) : target.id
-    const ticket = Symbol()
+    const mongo = profiles.find((p) => p.id === target.id)?.driver === 'mongodb'
+    // The tree and collection overview may mount together after saving a profile.
+    if (mongo && tickets.current.get(key)?.pending) return
+    const ticket = { id: target.id, pending: true }
     tickets.current.set(key, ticket)
     setBusy((b) => ({ ...b, [key]: true }))
     setErrors((e) => ({ ...e, [key]: '' }))
     try {
       if (child) {
-        const rows = await request(target, { kind: 'tables' })
+        const rows = mongo
+          ? (await mongoRequest(target, { action: 'collections' })).map((stats) => ({
+              name: stats.name,
+              schema: '',
+              view: false,
+              stats,
+            }))
+          : await request(target, { kind: 'tables' })
         if (tickets.current.get(key) === ticket) setTables((t) => ({ ...t, [key]: rows }))
       } else {
         const names = await request(target, { kind: 'databases' })
@@ -73,11 +84,14 @@ export function useCatalog() {
     } catch (e) {
       if (tickets.current.get(key) === ticket) setErrors((prev) => ({ ...prev, [key]: String(e) }))
     } finally {
+      ticket.pending = false
       if (tickets.current.get(key) === ticket) setBusy((b) => ({ ...b, [key]: false }))
     }
   }
   function invalidate(id: string) {
-    const keys = new Set([id, ...(dbs[id] ?? []).map((database) => dbKey({ id, database }))])
+    // Include the default database even if listing databases failed or is still pending.
+    const keys = new Set([id])
+    for (const [key, ticket] of tickets.current) if (ticket.id === id) keys.add(key)
     for (const key of keys) tickets.current.delete(key)
     function omit<T>(previous: Record<string, T>) {
       return Object.fromEntries(Object.entries(previous).filter(([key]) => !keys.has(key)))
@@ -286,7 +300,7 @@ export function Sidebar({
           <>
             {hint(key)}
             {!busy[key] && !errors[key] && tables[key]?.length === 0 && (
-              <div className="tree-hint">暂无表或视图</div>
+              <div className="tree-hint">{p.driver === 'mongodb' ? '暂无集合' : '暂无表或视图'}</div>
             )}
             {[false, true].map((view) => {
               const rows = filtered.filter((r) => r.view === view)
@@ -303,7 +317,7 @@ export function Sidebar({
                   >
                     <ChevronRight className="arrow" />
                     <Icon className="folder-icon" />
-                    {view ? '视图' : '表'}
+                    {p.driver === 'mongodb' ? '集合' : view ? '视图' : '表'}
                     <small>{rows.length}</small>
                   </button>
                   {opened &&
@@ -319,8 +333,9 @@ export function Sidebar({
                           title={name}
                           onClick={() => select(s)}
                         >
-                          {view ? <Eye /> : <Table2 />}
+                          {p.driver === 'mongodb' ? <Braces /> : view ? <Eye /> : <Table2 />}
                           <span>{name}</span>
+                          {table.stats?.count != null && <small>{table.stats.count.toLocaleString()}</small>}
                         </button>
                       )
                     })}
@@ -409,11 +424,11 @@ export function Sidebar({
       <div className="search">
         <Search />
         <input
-          aria-label="搜索连接、主机、种类、数据库或表"
+          aria-label="搜索连接、主机、种类、数据库、表或集合"
           title="用空格分隔多个关键词，同时匹配连接名称、主机、种类或已加载的库表"
           value={filter}
           onChange={(e) => search(e.target.value)}
-          placeholder="搜索连接、主机或库表"
+          placeholder="搜索连接、库表或集合"
         />
         {filter && (
           <button className="icon" aria-label="清除搜索" onClick={() => search('')}>

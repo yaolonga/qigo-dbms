@@ -13,7 +13,9 @@ fn profile() -> Profile {
         user: "reader@tenant#cluster".into(),
         database: "库".repeat(65),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }

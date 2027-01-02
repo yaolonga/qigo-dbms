@@ -268,6 +268,10 @@ fn is_dml(first: &str) -> bool {
 }
 
 fn read_grid(stmt: &mut rusqlite::Statement<'_>) -> Result<Grid> {
+    read_bound_grid(stmt, &[])
+}
+
+fn read_bound_grid(stmt: &mut rusqlite::Statement<'_>, params: &[String]) -> Result<Grid> {
     let mut grid = Grid {
         columns: (0..stmt.column_count())
             .map(|index| {
@@ -278,7 +282,7 @@ fn read_grid(stmt: &mut rusqlite::Statement<'_>) -> Result<Grid> {
             .collect::<Result<_>>()?,
         ..Grid::default()
     };
-    let mut rows = stmt.query([]).map_err(sqlite_error)?;
+    let mut rows = stmt.query(params_from_iter(params)).map_err(sqlite_error)?;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
         if grid.rows.len() >= MAX_ROWS {
             grid.truncated = true;
@@ -395,6 +399,11 @@ impl Session for Sqlite {
         Ok(Structure { columns, indexes })
     }
 
+    fn select(&mut self, query: PreparedSelect) -> Result<Grid> {
+        let mut stmt = self.conn.prepare(&query.sql).map_err(sqlite_error)?;
+        read_bound_grid(&mut stmt, &query.params)
+    }
+
     fn query(&mut self, sql: &str) -> Result<Grid> {
         // Reject a truncated statement before preparing even its first part.
         // Bound TEXT cells, in contrast, are passed with an explicit length.
@@ -500,5 +509,82 @@ mod tests {
             db.query("SELECT sum(v) FROM t").unwrap().rows[0][0].as_deref(),
             Some("3")
         );
+    }
+}
+
+impl transfer::Transfer for Sqlite {
+    fn stream(&mut self, sql: &str, emit: &mut transfer::Emit<'_>) -> Result<()> {
+        let mut stmt = self.conn.prepare(sql).map_err(sqlite_error)?;
+        let width = stmt.column_count();
+        let mut cursor = stmt.query([]).map_err(sqlite_error)?;
+        while let Some(row) = cursor.next().map_err(sqlite_error)? {
+            use db_io::SqlType::{Hex, Number, Text};
+            let mut values = Vec::with_capacity(width);
+            let mut types = Vec::with_capacity(width);
+            for i in 0..width {
+                let (cell, ty) = match row.get_ref(i).map_err(sqlite_error)? {
+                    ValueRef::Null => (None, Text),
+                    ValueRef::Integer(v) => (Some(v.to_string()), Number),
+                    ValueRef::Real(v) if v.is_finite() => (Some(format!("{v:?}")), Number),
+                    ValueRef::Real(_) => return Err("无法导出非有限数值".into()),
+                    ValueRef::Text(v) => (Some(decode_text(v)?.to_owned()), Text),
+                    ValueRef::Blob(v) => {
+                        check_field_len(v.len())?;
+                        (Some(hex::encode(v)), Hex)
+                    }
+                };
+                values.push(cell);
+                types.push(ty);
+            }
+            emit(values, &types)?;
+        }
+        Ok(())
+    }
+
+    fn ddl(&mut self, table: &Table) -> Result<transfer::Ddl> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sql FROM main.sqlite_schema WHERE tbl_name=?1 AND type IN ('table','index')
+             AND sql IS NOT NULL ORDER BY type='table' DESC",
+            )
+            .map_err(sqlite_error)?;
+        let mut rows = stmt.query([&table.name]).map_err(sqlite_error)?;
+        let create =
+            catalog_text(rows.next().map_err(sqlite_error)?.ok_or("缺少建表语句")?, 0)?.to_owned();
+        let mut after = Vec::new();
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            after.push((1, catalog_text(row, 0)?.to_owned()));
+        }
+        Ok(transfer::Ddl { create, after })
+    }
+
+    fn generated(&mut self, table: &Table) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM main.pragma_table_xinfo(?1,'main') WHERE hidden<>0")
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map([&table.name], |r| r.get(0))
+            .map_err(sqlite_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(sqlite_error)
+    }
+
+    fn insert(
+        &mut self,
+        sql: &str,
+        params: Vec<Cell>,
+    ) -> std::result::Result<u64, transfer::InsertFailure> {
+        use transfer::InsertFailure::*;
+        self.check_write_access()?;
+        self.conn
+            .execute(sql, params_from_iter(params))
+            .map(|n| n as u64)
+            .map_err(|err| match err.sqlite_error_code() {
+                Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch) => {
+                    Row(sqlite_error(err))
+                }
+                _ => Fatal(sqlite_error(err)),
+            })
     }
 }

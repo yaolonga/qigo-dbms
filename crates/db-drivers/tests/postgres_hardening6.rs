@@ -13,7 +13,9 @@ fn check(user: &str, configured: &str, selected: &str, expected: &str) {
         user: user.into(),
         database: configured.into(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     };
     let password = ["fake", "-独立", "%3D", "\u{2066}"].concat();

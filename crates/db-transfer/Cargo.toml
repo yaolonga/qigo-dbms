@@ -1,0 +1,13 @@
+[package]
+name = "db-transfer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+db-core = { path = "../db-core" }
+db-io = { path = "../db-io" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

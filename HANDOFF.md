@@ -1,4 +1,168 @@
-# 栖构数据库 v1 后续 · Redis 连接交接 · 2027-01-02
+# 栖构数据库 · Redis 与性能监控交接 · 2027-01-02
+
+本轮按顺序完成功能 6、7。共 **81 个改动文件**，65 个已跟踪文件修改、16 个新增。40 个文件仅补一行 Redis 默认字段。未提交、未推送，未改 qigo-ssh。临时数据库与生产预览均已关闭。操作说明和权限边界见 [README](README.md#redis-集群与哨兵--2027-01-02)。
+
+## 功能 6 · Redis 集群与哨兵 · 2027-01-02
+
+- `db-core/src/redis_topology.rs` 定义模式、地址校验、槽位表、重定向和无状态游标。Profile 新增可省略的 redis 字段，原有 Rust 构造点补默认值。注册表按部署区分内存密码，连接池按部署与实际 DB 分开。
+- `db-drivers/src/redis/routing.rs` 负责发现、分节点连接、哨兵切主、SCAN 和单键路由。拓扑由桌面测试连接、键浏览共用。MCP 沿用原有执行器边界，游标不能指定拓扑外地址。Redis 标签保留原先打开的 SQL 工作区。
+- 旧配置默认单机。集群 DB 固定为 0，首轮或显式刷新重新读槽位。类型与剩余 TTL 通过流水线批量读取，遇迁移时逐键处理重定向。SCAN 游标关联主节点，键及集合的大游标使用十进制字符串避免 JavaScript 精度损失。哨兵用 DB 0 发现，随后连接配置指定的数据 DB。改部署后需重填密码并重新授权 MCP。
+
+## 功能 7 · 慢查询与性能监控
+
+- `db-core/src/monitor.rs` 和 `Dialect::monitor_sql` 维护查询模板。驱动层 `monitor.rs` 分栏目取数，保留权限允许的结果。SQL 监控独立使用每配置 1 条、全局最多 4 条的连接池，避免占用普通查询池或继承编辑器事务。独立控制连接只在明确确认后复核会话、发送一次 KILL 或 PostgreSQL 信号。MCP 未增加监控和终止入口。
+- `redis/monitor.rs` 复用节点发现与数据连接，INFO 按节点汇总，SLOWLOG 只返回命令名与计时。MongoDB 沿用官方客户端、运行时和超时，`mongo/monitor.rs` 提取 serverStatus 和 currentOp 的必要字段。
+- `src/MonitorPanel.tsx`、`monitor.ts`、`monitor.css` 提供五类连接的中文面板。速率按 BigInt 计数差计算，隐藏标签和确认期间不定时采样。演示通过 Worker 修改内存会话。两套旧浏览器脚本的配置总数断言已随新增集群样例更新。
+
+## 功能 6、7 验证记录 · 2027-01-02
+
+| 检查 | 最终结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | **1,546 通过、0 失败、8 忽略**。比功能 5 新增 19 项默认测试。覆盖槽位与重定向、注册表和 MCP、回环 Redis 协议、大游标、不重放结果不明的写入、慢日志权限、SQL 模板、二次确认、目标变化和 SQLite 文件指标。已有 MongoDB 回环 BSON 测试增加 serverStatus 与 currentOp。 |
+| `cargo test --manifest-path src-tauri/Cargo.toml --offline` | 独立桌面工程编译成功，**3 通过**。 |
+| `npm run build` | Node.js 22.14.0，TypeScript 检查通过，Vite 7.3.8 转换 **1,818 个模块**，生产构建成功。 |
+| `node --experimental-strip-types --test --test-concurrency=1 scripts/test-*.mjs` | **130 通过、0 失败**。 |
+| Playwright + Chromium 生产预览 | **193 项通过**。Redis 16、监控 28、基础 16、MongoDB 20、数据同步 33、ER 图 17、查询构建器 27、导入导出 36。覆盖四主题、820 像素窄屏、定时刷新与暂停、筛选排序、操作确认与取消。各组控制台均无错误或警告。 |
+
+**另行运行的服务测试**　默认忽略的 8 个测试全部通过，共 10 次成功执行，未加到工作区通过数。MySQL 和 PostgreSQL 的监控测试各跑了两种配置。
+
+- 本地编译的 Redis 7.2.7，回环三主三从集群对分布在 3 个主节点的 18 个键执行分页搜索、详情、TTL 和删除，INFO 汇总覆盖全部主节点。另一套一哨兵、一主一从服务执行主动故障转移，原连接配置重新发现新主并成功读写。MOVED、ASK、READONLY 与慢日志权限分支通过本地 TCP 模拟。
+- 隔离 MySQL 8.0.46 分别使用 performance_schema 和写入 TABLE 的慢日志。验证真实 InnoDB 行锁等待、取消查询、终止连接及 4 条普通连接均忙时独立监控和取消。PGlite 0.6.4 经 PostgreSQL 协议分别验证有、无 pg_stat_statements。另跑两种协议原有的服务与同步测试。
+
+**未验证项**　未启动 Tauri 原生窗口联调。未测原生 PostgreSQL 的权限与实际终止信号、真实 MongoDB、生产 ACL、TLS、真实 Redis 在线迁槽、多哨兵仲裁、超大集群及生产负载。Redis MCP 通过宿主模拟执行器核对授权、只读、游标和审计，未接真实外部宿主。兼容方言未做国产库实机验证。
+
+### 复测与排查
+
+- 项目内 Cargo 缓存为 `target/cargo-home`，独立桌面工程使用 `target/sync-cargo` 和项目内 GTK、WebKit 库。Node.js 使用 `~/workspace/tools/node/bin`。最终统计来自完整运行结束的工作区日志，未重复计入定向测试。浏览器脚本为 `scripts/browser-redis.js`、`scripts/browser-monitor.js` 等 8 组。
+- PostgreSQL 跨连接同步首次与服务冒烟测试共用 PGlite 实例时，建表步骤报服务器错误。改为给同步两端各用独立空实例后通过，未修改同步逻辑。复测请隔离实例，避免同名 sample 表相互影响。
+- 服务测试只在隔离回环实例上运行。`crates/db-drivers/tests/redis.rs` 的 live_cluster 期望三个主节点，live_sentinel 在首次发现后等待测试环境主动切换 cache 主节点。`tests/monitor.rs` 的 MySQL 用例会创建临时测试库、制造行锁等待并向测试会话发送 KILL。测试前先核对端口和隔离范围。
+- 如后续有实机验收环境，先用非生产 PostgreSQL 的两个账号核对受限视图、取消查询、断开会话与确认时目标变更，再测 Redis 证书与迁槽、MongoDB clusterMonitor 权限和 Tauri 窗口。
+
+---
+
+## 历史交接 · 数据同步与结构对比 · 2027-01-02
+
+## 本轮范围与状态
+
+功能 5 已完成，工作区共 **26 个改动文件**，13 个已跟踪文件修改、13 个新增文件。未提交，未推送，未改动 qigo-ssh。操作步骤、默认值及约束见 [README](README.md#数据同步与结构对比--2027-01-02)。
+
+- **核心逻辑**　`crates/db-core/src/sync/` 生成差异列表、分阶段 DDL、类型映射与参数化行计划。复合主键使用有序元组，无主键按整行重复次数统计。SQLite 需要重建时，同表关联项共用一个勾选组，避免把建表与保留数据的步骤拆开。
+- **目录与写入**　`crates/db-drivers/src/transfer/sync/` 复用 `describe`、方言引用、原生 SQL 转储、流式读取和参数绑定。额外目录查询补充默认值和约束信息。同步使用独立连接，避免连接池重试重复写入。数据执行重新读取源，在目标事务内加锁、重算差异并核对预览版本。提交前连同保留的目标独有行一起逐值核对。脚本走 `db_transfer::inspect_sync` 和现有危险 SQL 策略，失败停止并返回逐条结果。
+- **入口与演示**　`src-tauri/src/sync.rs` 注册 `synchronize`，按连接 ID 通过注册表解析，阻塞任务与进度通道沿用导入导出方式。`src/SyncPanel.tsx`、`src/sync.ts` 和 `src/sync.css` 提供四主题中文界面。浏览器使用 `src/demo.worker.ts` 的两套示例数据，复用 `db-transfer` 的 WebAssembly 桥接。修改核心后运行 `node scripts/build-transfer.mjs` 重建 `src/transfer.wasm`。本轮已核对二进制与编译产物一致。
+- **权限边界**　未增加 MCP 工具。单连接授权不涵盖双端数据传输与删除确认。MCP 保留原有授权白名单、只读拦截和审计。
+
+### 数据同步与结构对比实际验证 · 2027-01-02
+
+| 检查 | 最终结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | **1,527 通过、0 失败、4 忽略**。新增默认运行 14 项，含 6 项核心单元测试和 8 项 SQLite 集成测试。覆盖复合主键、转义、类型映射、无主键重复行、1,201 行分批写入、旧预览拒绝、跨批失败回滚、触发器改写和 SQLite 重建后复比。 |
+| 另行运行 4 项默认忽略的服务测试 | **4 项通过**，未重复计入上行。隔离 MySQL 8.0.46 和 PGlite 0.6.4 各 2 项。新增 MySQL 同连接跨库和两个独立 PGlite 服务跨连接测试，实际执行结构和数据同步后复比均无差异。 |
+| `CARGO_BUILD_JOBS=1 cargo test --manifest-path src-tauri/Cargo.toml --offline` | 独立桌面工程编译通过，原有 **3 项测试通过**。 |
+| `npm run build` | Node.js 22.14.0，TypeScript 检查通过，Vite 7.3.8 转换 **1,813 个模块**，生产构建成功。 |
+| `node --experimental-strip-types --test --test-concurrency=1 scripts/test-*.mjs` | **125 通过、0 失败**。 |
+| Playwright + Chromium 生产预览 | **149 项通过**。同步 33 项、ER 图 17 项、查询构建器 27 项、导入导出 36 项、基础回归 16 项、MongoDB 20 项。覆盖四主题、紧凑窗口、跨方言建表草稿、编辑后危险检查、删除确认、模拟报告及无主键限制，控制台无错误或警告。 |
+
+**未验证项**　未启动 Tauri 原生窗口逐步联调进度和确认弹窗。PostgreSQL 协议用 PGlite 验证，当前环境不能切换到原生 PostgreSQL 所需的非 root 用户。未实测国产兼容数据库、真实跨方言迁移、生产级大库、复杂权限与 TLS、并发 DDL 或跨库一致性。
+
+### 本轮排查与后续实机验收
+
+本环境的默认 Cargo 缓存只读，工作区验证使用项目内的 `target/cargo-home`。Wasm 使用项目内准备的 Rust 1.101.0 和 `wasm32-unknown-unknown` 目标。首次全量测试的文档测试阶段与下一次编译重叠，旧依赖产物失效。上表统计来自随后独立跑完的完整工作区命令。SQLite 跨批回滚用已插入行数触发约束，避免文本键顺序让测试在首批提前失败。
+
+后续在隔离的 Tauri 测试环境选两份 SQLite 文件，先验证无触发器子表的整组重建、回滚和目标刷新。再对原生 PostgreSQL 验证跨模式约束、序列和并发更新，检查跨方言时间与高精度数值。避免对生产库直接运行未经核对的脚本。
+
+---
+
+## 历史交接 · ER 图与查询构建器 · 2027-01-02
+
+## 本轮完成情况
+
+工作区共改动 **32 个文件**，其中 19 个已跟踪文件有修改，13 个新增文件尚未跟踪。复核时未发现临时文件进入改动清单，`git diff --check` 通过。
+
+按顺序完成了功能 3「ER 图」和功能 4「查询构建器」。两者在关系型连接的顶部打开独立标签。改动保留在工作区，未提交、未推送。未改动 qigo-ssh 或增加 MCP 工具。演示步骤与边界见 [README](README.md#er-图与查询构建器--2027-01-02)。
+
+- **关系元数据**　`db-core/src/relations.rs` 通过 `Dialect::foreign_keys_sql` 按协议生成有序目录查询，`ForeignKeys` 复用限行网格。组件按源模式、表、约束和目标表合并复合键。SQLite 按目录实际拼写解析隐式主键。唯一性使用主键和目录唯一索引，排除部分索引。兼容方言共享对应协议路径，达梦只有模板。
+- **画布**　`src/useRelations.ts` 复用连接树目录和 `describe`，按页限制并发。`src/relations.ts`、`src/ErPanel.tsx` 做分层布局、交互和 SVG 下载。每页 16 张表，单页最多 200 条连线，外键目录超过 5 万个分量会停止展示并提示。推断只在本页生效，默认关闭。
+- **构建与执行**　`db-core/src/select.rs` 从结构化查询生成 SQL 与参数。`PreviewSelect` 在取数据库连接前返回。`RunSelect` 根据实际驱动重新生成 SQL，使用 MySQL 预处理、PostgreSQL 文本参数和 SQLite 绑定。`src/BuilderPanel.tsx` 从外键双向生成 JOIN 建议，复用 `DataGrid` 和 `QueryPanel`。编辑器仅在语句与绑定模板一致时执行原计划。参数不进入历史文本。
+- **演示**　`src/demo.worker.ts` 的 8 张表包含 7 条外键。格式与 SQL 复用 `src/demoCodec.ts` 的 WebAssembly 桥接，仍在 Worker 中执行。改动 Rust 生成器后运行 `node scripts/build-transfer.mjs` 并核对 `src/transfer.wasm`。本轮已核对二进制与构建产物一致。
+
+### ER 图与查询构建器实际验证 · 2027-01-02
+
+| 检查 | 结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | **1,513 通过、0 失败、2 忽略**。新增 10 项，含 6 项 db-core 测试和 4 项 SQLite 集成测试。SQLite 覆盖 1,001 个外键分量，最后一条复合键跨页。 |
+| 另行运行两项默认忽略的服务测试 | 隔离 MySQL 8.0.46 和 PGlite 0.6.4 本地协议服务各 **1 项通过**。覆盖外键目录、添加唯一索引后的基数变化、带引号与反斜杠的参数及 JOIN。未计入上行通过数。 |
+| `CARGO_BUILD_JOBS=1 cargo test --manifest-path src-tauri/Cargo.toml --offline` | 独立桌面工程编译通过，原有 **3 项测试通过**。 |
+| `npm run build` | Node.js 22.14.0，TypeScript 检查通过，Vite 7.3.8 转换 **1,810 个模块**并完成生产构建。 |
+| `node --experimental-strip-types --test --test-concurrency=1 scripts/test-*.mjs` | **125 通过、0 失败**，含 5 项关系、布局和连接建议测试。 |
+| Playwright + Chromium 生产预览 | **116 项通过**，ER 图 17 项、查询构建器 27 项、导入导出 36 项、基础回归 16 项、MongoDB 20 项。四主题、紧凑窗口、158 张表跨页搜索、SVG 下载、直接执行与编辑器结果一致性均通过，控制台无错误或警告。 |
+
+**未验证项**　未启动 Tauri 原生窗口手动联调，桌面 WebView 的 SVG 保存行为待确认。PostgreSQL 仅用 PGlite 验证协议路径，未测原生 PostgreSQL、国产数据库实机、复杂权限或 TLS。合成目录覆盖分页边界，未做生产级大库性能或并发 DDL 压测。
+
+### 后续实机验收
+
+在隔离的桌面库创建跨模式复合外键、唯一外键及自引用表，核对图中列对、基数和 JOIN 建议。再对比原生 PostgreSQL 上的参数查询结果，检查桌面 SVG 下载与大库切页延迟。
+
+---
+
+## 历史交接 · 数据导入导出 · 2027-01-02
+
+## 本轮范围和完成情况
+
+本轮仅完成导入导出，保留在工作区，未提交或推送。入口为关系型连接的顶部「导入导出」。可在浏览器演示库选 orders 下载文件，再选「导入数据」检查预览与映射。桌面端支持实际写库。格式、操作示例及限额见 [README](README.md#数据导入导出向导--2027-01-02)。
+
+- **共用策略**　`db-io` 注册表新增逐行写入接口，保留原有严格解析约定。向导选择允许报告 CSV 行宽错误的入口，xlsx 选择支持 deflate 的有界读取器。SQL 复用方言转义与批量 INSERT，支持 SQLite 动态存储类型、SQLite/MySQL 十六进制数据、PostgreSQL 标识列。新 `db-transfer` 统一格式参数、预览、类型推断、风险报告和浏览器接口。调整这些策略后用 `node scripts/build-transfer.mjs` 重建 `src/transfer.wasm`，需 Rust 的 `wasm32-unknown-unknown` 目标。已核对工作区静态文件与本轮编译产物一致。
+- **数据库读写**　`db_drivers::transfer` 每次使用独立连接，避免池重试重复执行。桌面端按表单次 SELECT 读取，行数上限加一判断截断。可按单表、多表或当前库全部普通表导出 SQL，先建表再写数据，后置索引或约束。CSV、xlsx、JSON 导入只写已有表，列名按实时目录检查，参数化批量插入。行级错误通过保存点拆批定位，可选中止并回滚或跳过，最多列 50 条错误。
+- **脚本与权限**　MCP 的 SQL 检查已移入 `db_core::sql_policy`。桌面端按方言切分整份脚本，预览和执行都检查风险，需确认才放行。脚本自行管理事务，失败前可能已有提交。MCP 继续直接拒绝危险语句。未增加文件工具，因为连接授权不包含本机文件权限，stdio 无交互式选文件与确认流程。
+- **向导与 IPC**　`TransferWizard.tsx` 复用四主题变量，浏览器 Worker 调用 Rust WebAssembly 实现下载和预览。桌面端的 `preview_export`、`export_file`、`preview_import`、`import_file`、`discard_import` 在 `src-tauri/src/transfer.rs`。路径只来自原生对话框，快照票据一次有效，导出临时文件成功后才保存到新文件名。执行使用阻塞工作线程及 Tauri Channel 进度通知，未开放通用前端文件系统权限。
+
+### 本轮实际验证 · 2027-01-02
+
+| 检查 | 结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | **1,503 通过、0 失败、2 忽略**。比上一轮增加 15 项，含 9 项 SQLite 导入导出集成测试、5 项共享格式与脚本检查、1 项压缩 xlsx 测试。 |
+| 两项默认忽略的服务测试 | 另行运行 `crates/db-drivers/tests/server.rs`，隔离 MySQL 8.0.46 **1 项通过**，PGlite 0.6.4 本地协议服务 **1 项通过**。覆盖 CSV 映射、重复键跳过、生成列、引号与反斜杠转义、转储和恢复。未计入上行通过数。 |
+| 独立桌面工程 | `cargo check --manifest-path src-tauri/Cargo.toml --offline` 通过。相同清单的 `cargo test` **3 项通过**，覆盖文件路径与防覆盖、符号链接、预览快照及文件限额。 |
+| `npm run build` | Node.js 22.14.0，TypeScript 检查通过，Vite 7.3.8 转换 **1,803 个模块**并完成生产构建。 |
+| `node --experimental-strip-types --test --test-concurrency=1 scripts/test-*.mjs` | **120 项通过、0 失败**。 |
+| Playwright + Chromium 生产预览 | **72 项通过**。向导 36 项、基础回归 16 项、MongoDB 回归 20 项。四主题下下载并重新预览 CSV、xlsx、JSON 和 SQL，控制台无错误或警告。将下载的多表 SQL 恢复到空 SQLite 库，两张表各 6 行。 |
+| LibreOffice Calc 24.2.7.2 无界面转换 | 打开下载的 xlsx，转成 CSV 后表头和 6 行值与 JSON 一致。另存为压缩 xlsx 后，用当前 WebAssembly 模块回读，表头和前 5 行预览一致。 |
+
+**未验证项**　未启动 Tauri 原生窗口手动联调文件对话框、进度和风险确认。未使用 Microsoft Excel、原生 PostgreSQL 服务或生产规模大表。PGlite 验证了 PostgreSQL 驱动和协议路径，未覆盖原生服务器权限、TLS 和复杂对象。SQLite 用 3,001 行合成数据验证了越过网格上限和截断提示，未做百万行内存、吞吐或并发一致性压测。
+
+### 下一步验收
+
+在隔离的桌面测试库中，从原生窗口依次验证文件选择、预览后修改源文件、风险确认与回滚报告。再用 Microsoft Excel 生成带共享字符串和公式缓存的工作簿，在原生 PostgreSQL 校对约束和标识列恢复，最后测大表峰值内存和写出吞吐。整库转储不覆盖视图、触发器、过程、账号或权限，也没有跨表快照保证。导出可超过导入文件的大小上限。
+
+---
+
+## 历史交接 · MongoDB 连接 · 2027-01-02
+
+## MongoDB 只读连接
+
+本轮只处理 MongoDB。沿用现有 `Profile`、`Registry`、`SessionSecrets`、`Request/Response`、驱动会话池和 Tauri 阻塞任务入口。官方 Rust 驱动 `mongodb 3.11.0` 与 `bson 2.15.0` 已成功拉取并构建，工作区和独立桌面工程的锁文件均已更新。生产连接使用官方驱动，`crates/db-drivers/tests/mongo.rs` 中的模拟服务仅用于测试。
+
+- **连接与密码**　中文窗口支持主机、端口、用户名、密码、认证库、默认库、TLS、超时和测试连接。单主机 URI 仅在前端解析，配置不保存 URI 或密码。认证库改变后不再沿用旧密码，连接池键区分认证库和超时。新增 `Profile.auth_source` 默认为空，序列化名称为 `authSource`，实际缺省值为 `admin`。旧配置兼容，Rust 结构体字面量及其测试夹具同步补齐。
+- **浏览与查询**　连接树和独立标签支持库、集合、统计及索引（含唯一性与 TTL）。文档和聚合结果可在 JSON 树与表格间切换。支持扩展 JSON、过滤、排序、投影与管道。服务端按 `skip/limit` 多取一条判断下一页，每页上限 100 条。原始 BSON 按字段读取，大文档截断并提示。单页内容预算 1 MiB，单文档最多 32 KiB。集合列表只为前 32 个集合尝试补充统计，其余可单独打开「统计」。
+- **权限与 MCP**　未开放写操作。共享策略递归拦截 `$out`、`$merge` 和服务器脚本。新增 `list_databases`、`list_collections`、`collection_stats`、`list_indexes`、`find_documents`、`aggregate`，总计 15 个工具。沿用连接快照白名单、变更撤权、执行前审计与结果审计。MongoDB 有效授权始终只读。独立 stdio 程序继续使用 `Disconnected`，接入真实数据库需要宿主提供执行器和授权。
+- **浏览器演示**　「文档演示」提供 `shop.orders`、`shop.customers`、`analytics.events`，Web Worker 支持常用查询和聚合子集。四个主题共用现有 CSS 变量。示例操作和限制见 [README](README.md#mongodb-只读连接--2027-01-02)。
+
+### 本轮实际验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `CARGO_BUILD_JOBS=1 cargo test --workspace` | **1,488 通过、0 失败、2 忽略**。忽略的是既有 MySQL 和 PostgreSQL 实机测试。新增的 16 项包含核心 5 项、驱动单测 7 项、本地 TCP 模拟服务 1 项及 MCP 3 项。 |
+| `npm run build` | Node.js 22.14.0，`tsc --noEmit` 通过，Vite 7.3.8 转换 1,800 个模块并完成生产构建。 |
+| `node --experimental-strip-types --test --test-concurrency=1 scripts/test-*.mjs` | **120 通过、0 失败**，其中 7 项为 MongoDB 专项。 |
+| Playwright + Chromium 生产预览 | `scripts/browser-mongo.js` 20 项、`scripts/browser-smoke.js` 16 项全部通过。覆盖四主题、紧凑窗口、两种视图、聚合末页、危险拦截、索引、URI 分离及保存后无密码。两次控制台均无错误或警告。 |
+| `CARGO_BUILD_JOBS=1 cargo check --manifest-path src-tauri/Cargo.toml --offline` | 已使用项目内 GTK/WebKit 开发依赖通过独立桌面工程编译检查。 |
+
+### 未验证项
+
+环境未安装 `mongod`，访问 MongoDB 官方分发站和软件包索引均超时。回环模拟服务验证了官方驱动实际发出的命令与返回值处理，真实服务器的认证、证书校验、权限差异和大集合性能仍待验证。未启动原生桌面窗口，未联调真实 MCP 宿主。后续实机验收可在隔离实例用只读账号核对认证库、TLS、集合统计权限、分页和聚合。所有改动保留在工作区，未提交或推送。
+
+---
+
+## 历史交接 · Redis 连接 · 2027-01-02
 
 ## Redis 连接
 

@@ -3,14 +3,25 @@ mod ddl;
 mod dialect;
 mod meta_cache;
 mod metadata;
+mod mongo;
+mod monitor;
+pub use monitor::*;
 mod redis;
+mod redis_topology;
+pub use redis_topology::*;
 mod registry;
+mod relations;
+mod select;
+pub use select::{PreparedSelect, SelectPlan};
 mod sql;
+pub mod sql_policy;
+pub mod sync;
 
 pub use ddl::{DdlColumn, DdlDefault, DdlType};
 pub use dialect::{DatabaseKind, Dialect, Protocol};
 pub use meta_cache::{MetaCache, MetaCacheStats};
 pub use metadata::MetadataSql;
+pub use mongo::*;
 pub use redis::{dangerous_redis_command, is_read_only_redis_command, pack_resp_command,
     parse_redis_command, parse_resp_value, RespValue};
 pub use registry::*;
@@ -27,6 +38,7 @@ pub enum Driver {
     Postgres,
     Sqlite,
     Redis,
+    Mongodb,
 }
 
 /// Only non-secret fields belong in the serialized profile.
@@ -41,10 +53,15 @@ pub struct Profile {
     /// SQLite file path, otherwise the initial database (optional).
     pub database: String,
     pub tls: bool,
+    #[serde(default, skip_serializing_if = "RedisMode::standalone")]
+    pub redis: RedisMode,
     /// Redis logical database number. Ignored by SQL drivers.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub db_index: u32,
-    /// Redis connect and command timeout in milliseconds. Zero uses the default.
+    /// MongoDB authentication database, independent of the database being browsed.
+    #[serde(default, rename = "authSource", alias = "auth_source", skip_serializing_if = "String::is_empty")]
+    pub auth_source: String,
+    /// Redis / MongoDB connect and command timeout in milliseconds. Zero uses the default.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub timeout_ms: u32,
 }
@@ -66,8 +83,18 @@ impl Profile {
             return Err("主机仅填写地址，账号和密码请单独填写".into());
         } else if self.host.trim().is_empty() || self.port == 0 {
             return Err("主机和端口不能为空".into());
+        } else if self.driver == Driver::Mongodb {
+            self.validate_mongo()?;
         } else if self.driver != Driver::Redis && self.user.trim().is_empty() {
             return Err("用户名不能为空".into());
+        }
+        if self.driver == Driver::Redis {
+            self.redis.validate(self.db_index)?;
+            if self.redis.standalone() {
+                redis_address(&redis_endpoint(&self.host, self.port))?;
+            }
+        } else if !self.redis.standalone() {
+            return Err("非 Redis 连接不能指定 Redis 节点".into());
         }
         if self.driver == Driver::Redis && self.timeout_ms > 120_000 {
             return Err("Redis 超时不能超过 120000 毫秒".into());
@@ -132,17 +159,25 @@ pub struct Edit {
 pub enum Request {
     Databases,
     Tables,
+    ForeignKeys { offset: u32 },
+    PreviewSelect { plan: SelectPlan },
+    RunSelect { plan: SelectPlan },
     Describe { table: Table },
     Browse { table: Table, page: u32, size: u32 },
     Update { table: Table, edit: Edit },
     Query { sql: String },
+    Mongo { database: String, operation: MongoOperation },
+    Monitor,
+    StopSession { target: StopTarget },
+    RedisTopology,
     RedisScan {
-        cursor: u64,
+        cursor: RedisCursor,
         pattern: String,
         count: u32,
     },
     RedisGetKey {
         key: String,
+        #[serde(deserialize_with = "value_cursor")]
         cursor: u64,
         limit: u32,
     },
@@ -158,7 +193,14 @@ pub enum Response {
     Tables(Vec<Table>),
     Structure(Structure),
     Grid(Grid),
+    Prepared(PreparedSelect),
     Updated,
+    MongoCollections(Vec<MongoStats>),
+    MongoStats(MongoStats),
+    MongoIndexes(Vec<MongoIndex>),
+    MongoDocuments(MongoPage),
+    Monitor(MonitorReport),
+    RedisTopology(RedisTopology),
     RedisKeys(RedisKeyPage),
     RedisValue(RedisValue),
     RedisReply(RedisReply),
@@ -166,6 +208,7 @@ pub enum Response {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct RedisKey {
+    pub node: String,
     pub key: String,
     pub kind: String,
     pub ttl_ms: i64,
@@ -173,7 +216,7 @@ pub struct RedisKey {
 
 #[derive(Debug, Serialize, Clone)]
 pub struct RedisKeyPage {
-    pub cursor: u64,
+    pub cursor: RedisCursor,
     pub keys: Vec<RedisKey>,
 }
 
@@ -183,8 +226,12 @@ pub struct RedisValue {
     pub kind: String,
     pub ttl_ms: i64,
     pub value: String,
-    pub cursor: u64,
+    pub cursor: RedisCursor,
     pub truncated: bool,
+}
+
+fn value_cursor<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
+    RedisCursor::deserialize(deserializer)?.value_cursor().map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Serialize, Clone)]

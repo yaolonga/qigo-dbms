@@ -38,7 +38,9 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
         }).collect();
         Self { profiles, calls: RefCell::default() }

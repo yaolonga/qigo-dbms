@@ -46,7 +46,9 @@ fn check(driver: Driver, sql: &str, read_only: &str, read_write: &str) {
         user: "fixture".into(),
         database: "example.db".into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     };
     let init = json!({

@@ -51,6 +51,10 @@ struct StoredProfile {
     #[serde(default)]
     db_index: u32,
     #[serde(default)]
+    redis: crate::RedisMode,
+    #[serde(default, rename = "authSource", alias = "auth_source")]
+    auth_source: String,
+    #[serde(default)]
     timeout_ms: u32,
     #[serde(flatten)]
     extra: HashMap<String, IgnoredAny>,
@@ -69,7 +73,7 @@ impl StoredProfile {
             Value::String(_) => serde_json::from_value(self.driver).ok(),
             _ => None,
         }
-        .ok_or("未知连接驱动，仅支持 mysql、postgres 和 sqlite")?;
+        .ok_or("未知连接驱动，仅支持 mysql、postgres、sqlite、redis 和 mongodb")?;
         let port = self
             .port
             .as_u64()
@@ -88,6 +92,8 @@ impl StoredProfile {
             database: self.database,
             tls: self.tls,
             db_index: self.db_index,
+            redis: self.redis,
+            auth_source: self.auth_source,
             timeout_ms: self.timeout_ms,
         };
         validate_profile(&profile)?;
@@ -108,7 +114,7 @@ fn validate_profile(profile: &Profile) -> Result<()> {
 
 // Profile::validate already rejects empty hosts, '/' and '@'. Reject pasted
 // connection strings without resolving names or rewriting the endpoint.
-fn is_single_host(host: &str) -> bool {
+pub(crate) fn is_single_host(host: &str) -> bool {
     if host.contains(['\\', '?', '#', ',', ';', '='])
         || host.chars().any(|c| c.is_whitespace() || c.is_control())
     {
@@ -171,6 +177,18 @@ pub struct Registry<S = SessionSecrets> {
     secrets: S,
     // A failed rollback may leave a replacement password for the wrong host.
     blocked_secrets: HashSet<String>,
+}
+
+impl Profile {
+    pub fn same_account(&self, other: &Self) -> bool {
+        self.driver == other.driver
+            && self.redis == other.redis
+            && self.host == other.host
+            && self.port == other.port
+            && self.user == other.user
+            && self.tls == other.tls
+            && (self.driver != Driver::Mongodb || self.mongo_auth_source() == other.mongo_auth_source())
+    }
 }
 
 impl<S: SecretStore> Registry<S> {
@@ -272,14 +290,7 @@ impl<S: SecretStore> Registry<S> {
     ) -> Result<()> {
         validate_profile(&profile)?;
         let keep = password.is_none()
-            && index.is_some_and(|i| {
-                let old = &self.profiles[i];
-                old.driver == profile.driver
-                    && old.host == profile.host
-                    && old.port == profile.port
-                    && old.user == profile.user
-                    && old.tls == profile.tls
-            });
+            && index.is_some_and(|i| self.profiles[i].same_account(&profile));
         let id = profile.id.clone();
         let mut next = self.profiles.clone();
         match index {
@@ -317,7 +328,9 @@ mod tests {
             user: "test".into(),
             database: "".into(),
             tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
         };
         registry

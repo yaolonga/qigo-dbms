@@ -16,7 +16,9 @@ fn profile() -> Profile {
         user: "读者@租户#集群".into(),
         database: "默认库".into(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }

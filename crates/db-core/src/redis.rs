@@ -84,7 +84,8 @@ pub fn dangerous_redis_command(args: &[String]) -> bool {
         "SLAVEOF" | "REPLICAOF" | "SWAPDB" | "MIGRATE" | "PSYNC" |
         "SYNC" | "ACL" | "COMMAND" | "MODULE" | "SCRIPT" | "FUNCTION" |
         "EVAL" | "EVALSHA" | "FCALL" | "FCALL_RO" | "RESTORE" | "DUMP" |
-        "SELECT" | "CLIENT" | "LATENCY" | "SLOWLOG")
+        "SELECT" | "CLIENT" | "LATENCY" | "SLOWLOG" | "CLUSTER" | "SENTINEL" |
+        "ASKING" | "READONLY" | "READWRITE" | "FAILOVER" | "AUTH" | "HELLO")
 }
 
 /// A conservative read-only allowlist for MCP's read-only grants.

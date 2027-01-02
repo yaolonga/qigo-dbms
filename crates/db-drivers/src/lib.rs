@@ -1,8 +1,11 @@
 //! Synchronous API. Call from a blocking worker, never from the UI thread.
+mod mongo;
+mod monitor;
 mod my;
 mod pg;
 mod redis;
 mod sqlite;
+pub mod transfer;
 
 use db_core::*;
 use std::borrow::Cow;
@@ -21,14 +24,53 @@ pub fn run(
     request: Request,
 ) -> Result<Response> {
     profile.validate()?;
-    let db = if database.is_empty() {
+    // A MongoDB client can serve every database on the authorized endpoint.
+    // Validate before pool checkout, including requests from non-UI callers.
+    match (&request, profile.driver) {
+        (Request::Mongo { database, operation }, Driver::Mongodb) => {
+            operation.validate(database).map_err(|err| err.message())?;
+        }
+        (Request::Mongo { .. }, _) => return Err("MongoDB 请求只能用于 MongoDB 连接".into()),
+        (Request::ForeignKeys { .. } | Request::PreviewSelect { .. } | Request::RunSelect { .. },
+            Driver::Redis | Driver::Mongodb) => return Err("该功能只适用于关系数据库".into()),
+        (Request::StopSession { target }, Driver::Mysql | Driver::Postgres) => { target.id()?; }
+        (Request::StopSession { .. }, _) => return Err("仅 MySQL 和 PostgreSQL 可终止会话".into()),
+        (Request::Databases | Request::Monitor, _) => {}
+        (_, Driver::Mongodb) => return Err("MongoDB 仅支持只读文档操作".into()),
+        _ => {}
+    }
+    if let Request::PreviewSelect { plan } = &request {
+        // Previews do not check out a connection or send SQL to the server.
+        return plan.compile(profile.driver.into()).map(Response::Prepared);
+    }
+    let redis_db;
+    let db = if profile.driver == Driver::Redis && database.is_empty() {
+        redis_db = profile.db_index.to_string();
+        &redis_db
+    } else if database.is_empty() || profile.driver == Driver::Mongodb {
         &profile.database
     } else {
         database
     };
+    // Use a fresh control connection outside the query pool. Never retry a
+    // cancellation or let a saturated query pool prevent intervention.
+    if let Request::StopSession { target } = &request {
+        let mut control = open_session(profile, password, db)?;
+        monitor::stop(&mut *control, profile.driver, target)?;
+        return Ok(Response::Updated);
+    }
     let key = PoolKey::new(profile, password, db);
+    // A monitor must still be able to list active sessions when all ordinary
+    // SQL connections are busy. It must not inherit an editor transaction.
+    let pool = if matches!(request, Request::Monitor)
+        && matches!(profile.driver, Driver::Mysql | Driver::Postgres)
+    {
+        monitor_pool()
+    } else {
+        session_pool()
+    };
     execute_with_pool(
-        session_pool(),
+        pool,
         key,
         profile.driver,
         &request,
@@ -41,6 +83,7 @@ fn open_session(profile: &Profile, password: Option<&str>, db: &str) -> Result<B
         Driver::Sqlite => Ok(Box::new(sqlite::Sqlite::open(&profile.database)?)),
         Driver::Mysql => Ok(Box::new(my::Mysql::open(profile, password, db)?)),
         Driver::Postgres => Ok(Box::new(pg::Pg::open(profile, password, db)?)),
+        Driver::Mongodb => Ok(Box::new(mongo::Mongo::open(profile, password)?)),
         Driver::Redis => Ok(Box::new(redis::Redis::open(profile, password, db)?)),
     }
 }
@@ -50,8 +93,20 @@ trait Session: Send {
     fn tables(&mut self) -> Result<Vec<Table>>;
     fn describe(&mut self, table: &Table) -> Result<Structure>;
     fn query(&mut self, sql: &str) -> Result<Grid>;
+    fn select(&mut self, _query: PreparedSelect) -> Result<Grid> {
+        Err("仅关系数据库支持查询构建器".into())
+    }
     fn update(&mut self, sql: &str, params: Vec<Cell>) -> Result<()>;
-    fn redis_scan(&mut self, _cursor: u64, _pattern: &str, _count: u32) -> Result<RedisKeyPage> {
+    fn mongo(&mut self, _db: &str, _operation: &MongoOperation) -> Result<Response> {
+        Err("当前连接不是 MongoDB".into())
+    }
+    fn monitor(&mut self) -> Result<MonitorReport> {
+        Err("当前连接不支持监控".into())
+    }
+    fn redis_topology(&mut self) -> Result<RedisTopology> {
+        Err("当前连接不是 Redis".into())
+    }
+    fn redis_scan(&mut self, _cursor: &RedisCursor, _pattern: &str, _count: u32) -> Result<RedisKeyPage> {
         Err("当前连接不是 Redis".into())
     }
     fn redis_get_key(&mut self, _key: &str, _cursor: u64, _limit: u32) -> Result<RedisValue> {
@@ -89,6 +144,11 @@ fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Res
     Ok(match request {
         Request::Databases => Response::Databases(session.databases()?),
         Request::Tables => Response::Tables(session.tables()?),
+        Request::PreviewSelect { plan } => Response::Prepared(plan.compile(driver.into())?),
+        Request::RunSelect { plan } => Response::Grid(session.select(plan.compile(driver.into())?)?),
+        Request::ForeignKeys { offset } => {
+            Response::Grid(session.query(&driver.dialect().foreign_keys_sql(*offset))?)
+        }
         Request::Describe { table } => Response::Structure(session.describe(table)?),
         Request::Query { sql } => {
             if sql.trim().is_empty() {
@@ -124,9 +184,16 @@ fn dispatch(session: &mut dyn Session, driver: Driver, request: &Request) -> Res
             session.update(&sql, params)?;
             Response::Updated
         }
+        Request::Mongo { database, operation } => session.mongo(database, operation)?,
+        Request::StopSession { .. } => return Err("请使用独立控制连接".into()),
+        Request::Monitor => Response::Monitor(match driver {
+            Driver::Mongodb | Driver::Redis => session.monitor()?,
+            _ => monitor::sql(session, driver)?,
+        }),
+        Request::RedisTopology => Response::RedisTopology(session.redis_topology()?),
         Request::RedisScan { cursor, pattern, count } => {
             if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
-            Response::RedisKeys(session.redis_scan(*cursor, pattern, *count)?)
+            Response::RedisKeys(session.redis_scan(cursor, pattern, *count)?)
         }
         Request::RedisGetKey { key, cursor, limit } => {
             if driver != Driver::Redis { return Err("Redis 请求只能用于 Redis 连接".into()); }
@@ -173,6 +240,13 @@ where
     // The failed session is never returned to the idle list. A fresh checkout
     // deliberately skips all idle sessions for this key and opens once.
     pool.release(&key, session, false);
+    // A dropped connection leaves the outcome of writes unknown.
+    if matches!(
+        request,
+        Request::RedisDeleteKey { .. } | Request::RedisExpireKey { .. } | Request::RedisCommand { .. }
+    ) {
+        return result;
+    }
     let mut retry = pool.checkout(&key, true, || open())?;
     let retry_result = dispatch(&mut *retry, driver, request);
     let retry_broken = retry_result
@@ -191,6 +265,9 @@ struct PoolKey {
     user: String,
     database: String,
     tls: bool,
+    auth_source: String,
+    redis: RedisMode,
+    timeout_ms: u32,
     password: Option<String>,
 }
 
@@ -202,6 +279,7 @@ impl PoolKey {
                 Driver::Postgres => 2,
                 Driver::Sqlite => 3,
                 Driver::Redis => 4,
+                Driver::Mongodb => 5,
             },
             host: profile.host.clone(),
             port: profile.port,
@@ -214,6 +292,9 @@ impl PoolKey {
                 database.to_owned()
             },
             tls: profile.tls,
+            auth_source: profile.auth_source.clone(),
+            redis: profile.redis.clone(),
+            timeout_ms: profile.timeout_ms,
             password: password.map(str::to_owned),
         }
     }
@@ -382,6 +463,15 @@ fn decrement_active(state: &mut PoolState, key: &PoolKey) {
     }
 }
 
+fn monitor_pool() -> &'static SessionPool {
+    static POOL: OnceLock<SessionPool> = OnceLock::new();
+    POOL.get_or_init(|| SessionPool::new(PoolLimits {
+        per_key: 1,
+        global: 4,
+        idle_ttl: Duration::from_secs(90),
+    }))
+}
+
 fn session_pool() -> &'static SessionPool {
     static POOL: OnceLock<SessionPool> = OnceLock::new();
     POOL.get_or_init(|| SessionPool::new(PoolLimits::default()))
@@ -520,6 +610,9 @@ mod tests {
             user: "fake-user".into(),
             database: database.into(),
             tls: false,
+            auth_source: String::new(),
+            redis: Default::default(),
+            timeout_ms: 0,
             password: password.map(str::to_owned),
         }
     }

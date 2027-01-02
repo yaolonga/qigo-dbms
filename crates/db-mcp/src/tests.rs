@@ -15,7 +15,9 @@ fn profile(id: &str) -> Profile {
         user: "fixture_user".into(),
         database: "fixture_db".into(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }
@@ -50,6 +52,19 @@ impl Executor for Fake {
                 rows: vec![vec![Some("9223372036854775807".into()), None]],
                 ..Grid::default()
             }),
+            Request::Databases => Response::Databases(vec!["shop".into()]),
+            Request::Mongo { operation, .. } => match operation {
+                db_core::MongoOperation::Collections => Response::MongoCollections(vec![]),
+                db_core::MongoOperation::Stats { .. } => Response::MongoStats(Default::default()),
+                db_core::MongoOperation::Indexes { .. } => Response::MongoIndexes(vec![]),
+                _ => Response::MongoDocuments(db_core::MongoPage {
+                    documents: (0..3).map(|n| db_core::MongoDocument {
+                        value: json!({"n": n}), truncated: false,
+                    }).collect(),
+                    has_more: false,
+                }),
+            },
+            Request::RedisScan {cursor,..}=>Response::RedisKeys(db_core::RedisKeyPage{cursor:cursor.clone(),keys:vec![]}),
             _ => panic!("unexpected request"),
         };
         self.calls.push((profile.clone(), access, request));
@@ -119,6 +134,7 @@ fn handshake_version_negotiation_and_notification_order() {
     assert_eq!(names, [
         "list_connections", "list_tables", "describe_table", "run_query",
         "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+        "list_databases", "list_collections", "collection_stats", "list_indexes", "find_documents", "aggregate",
     ]);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     assert_eq!(tools[3]["inputSchema"]["required"], json!(["connection_id","sql"]));
@@ -449,4 +465,112 @@ fn failed_audit_sink_blocks_execution() {
     let input = format!("{INIT}\n{READY}\n{call}\n");
     assert!(server.serve(input.as_bytes(), Vec::new()).is_err());
     assert!(server.executor.calls.is_empty());
+}
+
+fn mongo_server(access: Access) -> TestServer {
+    let mut server = ready(access);
+    let mut p = profile("docs");
+    p.driver = Driver::Mongodb;
+    p.auth_source = "admin".into();
+    server.executor.profiles.push(p.clone());
+    server.grant(&p, access).unwrap();
+    server
+}
+
+#[test]
+fn mongo_discovery_routes_catalog_and_limits_host_results_read_only() {
+    let mut server = mongo_server(Access::ReadWrite);
+    let granted = data(call(&mut server, "list_connections", json!({})));
+    let docs = granted.as_array().unwrap().iter().find(|g| g["id"] == "docs").unwrap();
+    assert_eq!(docs["access"], "read_only");
+    let args = json!({"connection_id":"docs","database":"shop","collection":"orders"});
+    assert_eq!(data(call(&mut server, "list_databases", json!({"connection_id":"docs"}))), json!(["shop"]));
+    data(call(&mut server, "list_collections", json!({"connection_id":"docs","database":"shop"})));
+    data(call(&mut server, "collection_stats", args.clone()));
+    data(call(&mut server, "list_indexes", args.clone()));
+    for tool in ["find_documents", "aggregate"] {
+        let mut query = args.clone();
+        query["limit"] = json!(2);
+        query["skip"] = json!(10);
+        if tool == "aggregate" {
+            query["pipeline"] = json!([{"$match":{"private":"marker"}}]);
+        } else {
+            query["filter"] = json!({"private":"marker"});
+            query["sort"] = json!({"z":1,"a":-1});
+            query["projection"] = json!({"_id":0});
+        }
+        let result = data(call(&mut server, tool, query));
+        assert_eq!(result["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(result["has_more"], true);
+    }
+    assert_eq!(server.executor.calls.len(), 6);
+    assert!(server.executor.calls.iter().all(|(p, access, _)| p.id == "docs" && *access == Access::ReadOnly));
+    let log = String::from_utf8(server.audit).unwrap();
+    assert_eq!(log.matches("executing").count(), 6);
+    assert_eq!(log.matches("read_only").count(), 12);
+    assert!(!log.contains("marker") && !log.contains("orders"));
+}
+
+#[test]
+fn mongo_policy_applies_after_authorization_and_audits_denials() {
+    for access in [Access::ReadOnly, Access::ReadWrite] {
+        let mut server = mongo_server(access);
+        let mut args = json!({"connection_id":"hidden","database":"shop","collection":"orders",
+            "pipeline":[{"$out":"private_marker"}]});
+        denied(call(&mut server, "aggregate", args.clone()), "unauthorized");
+        args["connection_id"] = json!("docs");
+        denied(call(&mut server, "aggregate", args.clone()), "dangerous_mongodb_operation");
+        args["pipeline"] = json!([{"$lookup":{"pipeline":[{"$merge":"private_marker"}]}}]);
+        denied(call(&mut server, "aggregate", args), "dangerous_mongodb_operation");
+        denied(call(&mut server, "find_documents", json!({"connection_id":"docs","database":"shop",
+            "collection":"orders","filter":{"$where":"private_marker"}})), "dangerous_mongodb_operation");
+        assert!(server.executor.calls.is_empty());
+        let log = String::from_utf8(server.audit).unwrap();
+        assert_eq!(log.matches("dangerous_mongodb_operation").count(), 3);
+        assert!(!log.contains("private_marker") && !log.contains("executing"));
+    }
+}
+
+#[test]
+fn mongo_rejects_invalid_parameters_cross_driver_and_changed_auth_source() {
+    let mut server = mongo_server(Access::ReadOnly);
+    for (tool, args) in [
+        ("list_databases", json!({"connection_id":"open"})),
+        ("run_query", json!({"connection_id":"docs","sql":"SELECT 1"})),
+        ("find_documents", json!({"connection_id":"docs","database":"shop","collection":"t","limit":101})),
+        ("find_documents", json!({"connection_id":"docs","database":"shop","collection":"t","filter":null})),
+        ("aggregate", json!({"connection_id":"docs","database":"shop","collection":"t","pipeline":{}})),
+    ] {
+        assert_eq!(call(&mut server, tool, args)["error"]["code"], -32602);
+    }
+    server.executor.profiles.last_mut().unwrap().auth_source = "shop".into();
+    denied(call(&mut server, "list_databases", json!({"connection_id":"docs"})), "unauthorized");
+    assert!(server.executor.calls.is_empty());
+}
+
+#[test]
+fn redis_deployment_snapshot_cursor_permissions_and_audit() {
+    use db_core::RedisMode;
+    for mode in [
+        RedisMode::Cluster { nodes: vec!["node:7000".into()] },
+        RedisMode::Sentinel { nodes: vec!["node:26379".into()], master: "cache".into() },
+    ] {
+        let mut server = ready(Access::ReadOnly);
+        let mut p = profile("open");
+        p.driver = Driver::Redis;
+        p.redis = mode;
+        server.executor.profiles[0] = p.clone();
+        server.grant(&p, Access::ReadOnly).unwrap();
+        let args = json!({"connection_id":"open","cursor":"node:7000|18446744073709551615"});
+        assert_eq!(data(call(&mut server, "list_keys", args.clone()))["cursor"], args["cursor"]);
+        assert_eq!(server.executor.calls[0].0, p);
+        denied(call(&mut server,"delete_key",json!({"connection_id":"open","key":"private-key"})), "read_only");
+        denied(call(&mut server,"run_redis_command",json!({"connection_id":"open","command":"KEYS *"})), "dangerous_redis_command");
+        server.executor.profiles[0].redis = RedisMode::Standalone;
+        denied(call(&mut server,"list_keys",args),"unauthorized");
+        assert_eq!(server.executor.calls.len(),1);
+        let audit = String::from_utf8(server.audit).unwrap();
+        assert!(audit.contains("executing"));
+        assert!(!audit.contains("private-key") && !audit.contains("node:") && !audit.contains("KEYS *"));
+    }
 }

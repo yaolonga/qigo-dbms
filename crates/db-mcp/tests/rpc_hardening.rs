@@ -17,7 +17,9 @@ fn profile(id: &str) -> Profile {
         user: "fixture_user".into(),
         database: "fixture_db".into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }
@@ -248,7 +250,7 @@ fn only_a_valid_initialized_notification_completes_the_handshake() {
     assert_eq!(replies[3], error(Value::Null, -32600));
     assert_eq!(replies[4], error(json!(2), -32002));
     assert_eq!(replies[5]["id"], 3);
-    assert_eq!(replies[5]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(replies[5]["result"]["tools"].as_array().unwrap().len(), 15);
     assert_eq!(replies[6], error(json!("init"), -32600));
 }
 

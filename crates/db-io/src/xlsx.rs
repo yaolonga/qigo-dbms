@@ -548,7 +548,23 @@ fn peek_zip(input: &mut dyn BufRead) -> io::Result<(Option<u8>, Option<u8>)> {
     }
 }
 
+impl Xlsx {
+    /// Opt in to ordinary Excel ZIP compression. Cap the combined expanded
+    /// bytes of every entry, including parts the worksheet reader ignores.
+    pub fn with_deflate() -> impl Importer {
+        WorkbookReader { deflate: true }
+    }
+}
+
 impl Importer for Xlsx {
+    fn import(&self, input: &mut dyn BufRead, sink: &mut ImportSink<'_>) -> io::Result<()> {
+        WorkbookReader { deflate: false }.import(input, sink)
+    }
+}
+
+struct WorkbookReader { deflate: bool }
+
+impl Importer for WorkbookReader {
     fn import(&self, input: &mut dyn BufRead, sink: &mut ImportSink<'_>) -> io::Result<()> {
         let mut bytes = Vec::new();
         let not_zip = || unsupported("xlsx requires a ZIP archive");
@@ -571,12 +587,12 @@ impl Importer for Xlsx {
         if bytes.len() == MAX_ZIP_BYTES && peek_zip(input)?.0.is_some() {
             return Err(invalid("xlsx ZIP exceeds 64 MiB"));
         }
-        let parts = zip::read(&bytes)?;
+        let parts = zip::read(&bytes, self.deflate)?;
         let shared = match parts.shared {
-            Some(xml) => read_shared_strings(xml)?,
+            Some(xml) => read_shared_strings(&xml)?,
             None => Vec::new(),
         };
-        read_worksheet(parts.sheet, &shared, sink)
+        read_worksheet(&parts.sheet, &shared, sink)
     }
 }
 
@@ -587,10 +603,11 @@ fn unsupported(message: &'static str) -> io::Error {
 mod zip {
     use super::{crc32, invalid, io, unsupported, MAX_ZIP_ENTRIES};
     use std::collections::HashSet;
+    use std::borrow::Cow;
 
     pub(super) struct Parts<'a> {
-        pub sheet: &'a [u8],
-        pub shared: Option<&'a [u8]>,
+        pub sheet: Cow<'a, [u8]>,
+        pub shared: Option<Cow<'a, [u8]>>,
     }
 
     // All field offsets below are relative to a checked, fixed-size header.
@@ -610,9 +627,10 @@ mod zip {
         Ok(field)
     }
 
-    fn check_method(method: u16) -> io::Result<()> {
+    fn check_method(method: u16, deflate: bool) -> io::Result<()> {
         match method {
             0 => Ok(()),
+            8 if deflate => Ok(()),
             8 => Err(unsupported("xlsx ZIP deflate is unsupported (stored entries only)")),
             _ => Err(unsupported("unsupported xlsx ZIP compression method")),
         }
@@ -642,20 +660,22 @@ mod zip {
         fields: &'a [u8],
     }
 
-    fn central_record<'a>(directory: &mut &'a [u8]) -> io::Result<Record<'a>> {
+    fn central_record<'a>(directory: &mut &'a [u8], deflate: bool) -> io::Result<Record<'a>> {
         let header = take(directory, 46)?;
         if !header.starts_with(b"PK\x01\x02") {
             return Err(invalid("invalid xlsx ZIP central directory signature"));
         }
-        check_method(u16_at(header, 10))?;
+        let method = u16_at(header, 10);
+        check_method(method, deflate)?;
         let flags = u16_at(header, 8);
-        if flags & !0x0808 != 0 || u16_at(header, 34) != 0 {
+        let allowed = if method == 8 { 0x080e } else { 0x0808 };
+        if flags & !allowed != 0 || u16_at(header, 34) != 0 {
             return Err(unsupported("unsupported xlsx ZIP flags, encryption or split archive"));
         }
         let name = take(directory, u16_at(header, 28) as usize)?;
         check_extra(take(directory, u16_at(header, 30) as usize)?)?;
         let comment = take(directory, u16_at(header, 32) as usize)?;
-        if name.is_empty() || name.contains(&0) || u32_at(header, 20) != u32_at(header, 24) {
+        if name.is_empty() || name.contains(&0) || (method == 0 && u32_at(header, 20) != u32_at(header, 24)) {
             return Err(invalid("invalid stored xlsx ZIP name or size"));
         }
         // Interpret external attributes only for known creator systems.
@@ -682,12 +702,12 @@ mod zip {
         })
     }
 
-    fn local_data<'a>(local: &mut &'a [u8], entry: &Record<'_>) -> io::Result<&'a [u8]> {
+    fn local_data<'a>(local: &mut &'a [u8], entry: &Record<'_>, deflate: bool) -> io::Result<Cow<'a, [u8]>> {
         let header = take(local, 30)?;
         if !header.starts_with(b"PK\x03\x04") {
             return Err(invalid("invalid xlsx ZIP local signature"));
         }
-        check_method(u16_at(header, 8))?;
+        check_method(u16_at(header, 8), deflate)?;
         let name = take(local, u16_at(header, 26) as usize)?;
         check_extra(take(local, u16_at(header, 28) as usize)?)?;
         if name != entry.name || &header[4..14] != entry.metadata {
@@ -707,7 +727,23 @@ mod zip {
                 return Err(invalid("xlsx ZIP data descriptor mismatch"));
             }
         }
-        if crc32(data) != u32_at(entry.fields, 0) {
+        let data = if u16_at(header, 8) == 8 {
+            use flate2::{Decompress, FlushDecompress, Status};
+            let size = u32_at(entry.fields, 8) as usize;
+            let mut decoder = Decompress::new(false);
+            let mut output = vec![0; size + 1];
+            let status = decoder.decompress(data, &mut output, FlushDecompress::Finish)
+                .map_err(|_| invalid("invalid xlsx deflate stream"))?;
+            if status != Status::StreamEnd || decoder.total_in() != data.len() as u64
+                || decoder.total_out() != size as u64 {
+                return Err(invalid("xlsx deflate length mismatch"));
+            }
+            output.truncate(size);
+            Cow::Owned(output)
+        } else {
+            Cow::Borrowed(data)
+        };
+        if crc32(&data) != u32_at(entry.fields, 0) {
             return Err(invalid("xlsx ZIP CRC32 mismatch"));
         }
         Ok(data)
@@ -750,12 +786,17 @@ mod zip {
         Err(error.unwrap_or_else(|| invalid("missing or truncated xlsx ZIP end record")))
     }
 
-    pub(super) fn read(bytes: &[u8]) -> io::Result<Parts<'_>> {
+    pub(super) fn read(bytes: &[u8], deflate: bool) -> io::Result<Parts<'_>> {
         let (count, start, mut directory) = directory(bytes)?;
+        let mut expanded = 128 * 1024 * 1024usize;
         let mut records = Vec::with_capacity(count);
         let mut names = HashSet::new();
         for _ in 0..count {
-            let entry = central_record(&mut directory)?;
+            let entry = central_record(&mut directory, deflate)?;
+            if deflate {
+                expanded = expanded.checked_sub(u32_at(entry.fields, 8) as usize)
+                    .ok_or_else(|| invalid("expanded xlsx exceeds 128 MiB"))?;
+            }
             if !names.insert(entry.name) {
                 return Err(invalid("duplicate xlsx ZIP entry"));
             }
@@ -775,7 +816,7 @@ mod zip {
             if entry.offset != start - local.len() {
                 return Err(invalid("invalid xlsx ZIP local entry offset"));
             }
-            let data = local_data(&mut local, &entry)?;
+            let data = local_data(&mut local, &entry, deflate)?;
             match entry.name {
                 b"xl/worksheets/sheet1.xml" => sheet = Some(data),
                 b"xl/sharedStrings.xml" => shared = Some(data),

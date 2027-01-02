@@ -17,7 +17,9 @@ fn profile(id: &str) -> Profile {
         user: "example".into(),
         database: String::new(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }

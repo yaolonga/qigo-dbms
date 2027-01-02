@@ -42,7 +42,9 @@ fn profile(id: &str, driver: Driver) -> Profile {
         user: "fixture".into(),
         database: "fixture.db".into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }
@@ -121,7 +123,7 @@ fn discovery_matches_accepted_fields_required_arguments_and_limits() {
     let result = exchange(profile("open", Driver::Postgres), "tools/list", json!({}));
     assert!(result.calls.is_empty() && result.audit.is_empty());
     let tools = result.reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 15);
     for (tool, (name, args, required)) in tools.iter().take(4).zip(cases()) {
         assert_eq!(tool["name"], name);
         let description = tool["description"].as_str().unwrap();
@@ -308,7 +310,7 @@ fn schema_is_conditional_and_view_defaults_to_false() {
             let valid = match driver {
                 Driver::Postgres => !expected.is_empty(),
                 Driver::Mysql | Driver::Sqlite => expected.is_empty(),
-                Driver::Redis => unreachable!(),
+                Driver::Redis | Driver::Mongodb => unreachable!(),
             };
             if valid {
                 assert_eq!(result.reply["result"]["isError"], false);

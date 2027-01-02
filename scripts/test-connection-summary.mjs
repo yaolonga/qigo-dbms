@@ -20,13 +20,15 @@ const profile = (id, driver = 'mysql', fields = {}) =>
 const ids = (rows) => rows.map(({ profile }) => profile.id)
 const emptyMatches = { recent: [], incomplete: [], missingPassword: [], unknownPassword: [] }
 
-test('空清单的总数、九种数据库、未知种类和全部交集均为空', () => {
+test('空清单的总数、十一种数据库、未知种类和全部交集均为空', () => {
   const summary = summarizeConnections([])
   assert.equal(summary.total, 0)
   assert.deepEqual(summary.byKind, {
     mysql: 0,
     postgres: 0,
     sqlite: 0,
+    redis: 0,
+    mongodb: 0,
     dm: 0,
     kingbasees: 0,
     opengauss: 0,
@@ -43,20 +45,20 @@ test('空清单的总数、九种数据库、未知种类和全部交集均为�
   assert.deepEqual(intersectSummary([], { ...summary, recent }), emptyMatches)
 })
 
-test('按驱动标识分别累加九种数据库，名称和兼容协议不影响归属', () => {
+test('按驱动标识分别累加十一种数据库，名称和兼容协议不影响归属', () => {
   const profiles = Object.freeze([
     ...connectionKinds.map((kind) => profile(kind, kind, { database: 'demo.db' })),
     profile('a', 'mysql', { name: '达梦 TiDB' }),
     profile('b', 'kingbasees', { name: 'PostgreSQL' }),
   ])
   const summary = summarizeConnections(profiles)
-  assert.equal(summary.total, 11)
+  assert.equal(summary.total, connectionKinds.length + 2)
   for (const kind of connectionKinds) {
     assert.equal(summary.byKind[kind], ['mysql', 'kingbasees'].includes(kind) ? 2 : 1)
   }
   assert.equal(summary.byKind.unknown, 0)
   assert.equal(summary.incomplete.size, 0)
-  assert.equal(summary.unknownPassword.size, 10)
+  assert.equal(summary.unknownPassword.size, connectionKinds.length + 1)
   assert.equal(summarizeConnections([]).byKind.mysql, 0)
 })
 

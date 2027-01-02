@@ -95,6 +95,7 @@ pub struct ImportSink<'a> {
     columns: Option<Vec<String>>,
     rows: usize,
     limit: Option<usize>,
+    pub(crate) variable_width: bool,
     callback: &'a mut Callback<'a>,
 }
 
@@ -119,10 +120,51 @@ impl ImportSink<'_> {
             .columns
             .as_deref()
             .ok_or_else(|| invalid("missing header"))?;
-        check_width(columns, &row, self.rows)?;
+        if !self.variable_width {
+            check_width(columns, &row, self.rows)?;
+        }
         (self.callback)(columns, row)?;
         self.rows += 1;
         Ok(())
+    }
+}
+
+/// Push interface for native database cursors. Finish only after the cursor
+/// completes successfully so a failed source cannot publish a partial file.
+pub struct RowWriter<'a> {
+    strategy: &'a dyn Exporter,
+    options: ExportOptions<'a>,
+    out: &'a mut dyn Write,
+    count: usize,
+}
+
+impl RowWriter<'_> {
+    pub fn push(&mut self, row: &[Cell]) -> io::Result<()> {
+        self.push_typed(row, &[])
+    }
+
+    /// Override SQL literal types for this row only. SQLite storage classes
+    /// may vary within the same column. Other formats use positional cells.
+    pub fn push_typed(&mut self, row: &[Cell], types: &[SqlType]) -> io::Result<()> {
+        let mut options = self.options;
+        if let Some(sql) = &mut options.sql {
+            if !types.is_empty() {
+                sql.types = types;
+            }
+        }
+        if self.options.limit == Some(self.count) {
+            return Err(invalid("row limit exceeded"));
+        }
+        check_width(self.options.columns, row, self.count)?;
+        self.strategy
+            .write_row(&options, self.count, row, self.out)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> io::Result<usize> {
+        self.strategy.finish(self.out)?;
+        Ok(self.count)
     }
 }
 
@@ -182,18 +224,31 @@ impl Registry {
         rows: impl IntoIterator<Item = io::Result<R>>,
         out: &mut dyn Write,
     ) -> io::Result<usize> {
-        let exporter = self.exporters.get(&key(format)).ok_or_else(unsupported)?;
-        exporter.begin(options, out)?;
-        let mut count = 0;
+        let mut writer = self.writer(format, *options, out)?;
         for row in rows.into_iter().take(options.limit.unwrap_or(usize::MAX)) {
-            let row = row?;
-            let cells = row.as_ref();
-            check_width(options.columns, cells, count)?;
-            exporter.write_row(options, count, cells, out)?;
-            count += 1;
+            writer.push(row?.as_ref())?;
         }
-        exporter.finish(out)?;
-        Ok(count)
+        writer.finish()
+    }
+
+    pub fn writer<'a>(
+        &'a self,
+        format: &str,
+        options: ExportOptions<'a>,
+        out: &'a mut dyn Write,
+    ) -> io::Result<RowWriter<'a>> {
+        let strategy = self
+            .exporters
+            .get(&key(format))
+            .ok_or_else(unsupported)?
+            .as_ref();
+        strategy.begin(&options, out)?;
+        Ok(RowWriter {
+            strategy,
+            options,
+            out,
+            count: 0,
+        })
     }
 
     /// Stops at the limit without validating the remaining input. Callback errors
@@ -203,6 +258,19 @@ impl Registry {
         format: &str,
         input: &mut dyn BufRead,
         limit: Option<usize>,
+        on_row: impl FnMut(&[String], Row) -> io::Result<()>,
+    ) -> io::Result<ImportReport> {
+        self.import_records(format, input, limit, false, on_row)
+    }
+
+    /// Let the application diagnose complete CSV records of the wrong width.
+    /// Syntax, decoding and resource errors always stop the parser.
+    pub fn import_records(
+        &self,
+        format: &str,
+        input: &mut dyn BufRead,
+        limit: Option<usize>,
+        allow_ragged_csv: bool,
         mut on_row: impl FnMut(&[String], Row) -> io::Result<()>,
     ) -> io::Result<ImportReport> {
         let importer = self.importers.get(&key(format)).ok_or_else(unsupported)?;
@@ -210,6 +278,7 @@ impl Registry {
             columns: None,
             rows: 0,
             limit,
+            variable_width: allow_ragged_csv && key(format) == "csv",
             callback: &mut on_row,
         };
         importer.import(input, &mut sink)?;

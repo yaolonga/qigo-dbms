@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod transfer;
+mod sync;
 use db_core::{Profile, Registry, Request, Response, Result, SessionSecrets};
 use std::sync::{Mutex, MutexGuard};
 use tauri::{Manager, State};
@@ -36,23 +38,22 @@ async fn test_connection(
     state: State<'_, Connections>,
     profile: Profile,
     password: Option<String>,
-) -> Result<()> {
+) -> Result<Response> {
     profile.validate()?;
     let effective_password = if password.is_some() {
         password
     } else {
         let registry = state.lock()?;
         registry.resolve(&profile.id).ok().and_then(|(old, secret)| {
-            let same_endpoint = old.driver == profile.driver
-                && old.host == profile.host
-                && old.port == profile.port
-                && old.user == profile.user
-                && old.tls == profile.tls;
-            same_endpoint.then_some(secret).flatten()
+            old.same_account(&profile).then_some(secret).flatten()
         })
     };
     tauri::async_runtime::spawn_blocking(move || {
-        db_drivers::run(&profile, effective_password.as_deref(), "", Request::Databases).map(|_| ())
+        if profile.driver == db_core::Driver::Redis {
+            db_drivers::run(&profile, effective_password.as_deref(), "", Request::RedisTopology)
+        } else {
+            db_drivers::run(&profile, effective_password.as_deref(), "", Request::Databases).map(|_| Response::Updated)
+        }
     })
     .await
     .map_err(|_| "数据库测试任务中断".to_string())?
@@ -75,6 +76,8 @@ async fn request_db(
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(transfer::Imports::default())
         .setup(|app| {
             let path = app.path().app_config_dir()?.join("connections.json");
             let registry =
@@ -87,7 +90,13 @@ fn main() {
             save_profile,
             delete_profile,
             test_connection,
-            request_db
+            request_db,
+            sync::synchronize,
+            transfer::preview_export,
+            transfer::export_file,
+            transfer::preview_import,
+            transfer::import_file,
+            transfer::discard_import
         ])
         .run(tauri::generate_context!())
         .expect("无法启动栖构数据库");

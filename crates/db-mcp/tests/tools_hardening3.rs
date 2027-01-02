@@ -29,7 +29,9 @@ fn profile(id: &str) -> Profile {
         user: "fixture".into(),
         database: "demo".into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }

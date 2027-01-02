@@ -716,6 +716,13 @@ impl Session for Mysql {
         Ok(Structure { columns, indexes })
     }
 
+    fn select(&mut self, query: PreparedSelect) -> Result<Grid> {
+        let mut result = self.0.exec_iter(query.sql, query.params).map_err(mysql_error)?;
+        let set = result.iter().ok_or(INVALID_RESULT)?;
+        let columns = ResultColumns::new(set.columns().as_ref())?;
+        collect_grid(columns, 0, set.map(|row| row.map(mysql::Row::unwrap)))
+    }
+
     fn query(&mut self, sql: &str) -> Result<Grid> {
         let mut result = self.0.query_iter(sql).map_err(mysql_error)?;
         let mut grid = Grid::default();
@@ -778,7 +785,9 @@ mod tests {
             user: "reader@tenant#cluster".into(),
             database: String::new(),
             tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
         }
     }
@@ -1857,5 +1866,101 @@ mod tests {
             let fixed = format!("MySQL {reason}（错误码 {code}）");
             assert!(matches!(result, Err(ref e) if e == &fixed), "code {code}");
         }
+    }
+}
+
+impl transfer::Transfer for Mysql {
+    fn stream(&mut self, sql: &str, emit: &mut transfer::Emit<'_>) -> Result<()> {
+        let result = self.0.query_iter(sql).map_err(mysql_error)?;
+        let columns = ResultColumns::new(result.columns().as_ref())?;
+        for row in result {
+            let values = row.map_err(mysql_error)?.unwrap();
+            if values.len() != columns.fields.len() {
+                return Err(INVALID_RESULT.into());
+            }
+            use db_io::SqlType::{Hex, Text};
+            let mut types = vec![Text; values.len()];
+            let row = values
+                .into_iter()
+                .zip(&columns.fields)
+                .enumerate()
+                .map(|(index, (v, field))| {
+                    if let Value::Bytes(bytes) = &v {
+                        if matches!(field.kind, ResultKind::Binary) {
+                            check_field_len(bytes.len())?;
+                            types[index] = Hex;
+                            return Ok(Some(hex::encode(bytes)));
+                        }
+                        std::str::from_utf8(bytes).map_err(|_| "MySQL 文本包含无效 UTF-8")?;
+                    }
+                    field.decode(v)
+                })
+                .collect::<Result<_>>()?;
+            emit(row, &types)?;
+        }
+        Ok(())
+    }
+
+    fn ddl(&mut self, table: &Table) -> Result<transfer::Ddl> {
+        let sql = format!("SHOW CREATE TABLE {}", Driver::Mysql.qualified(table));
+        let (_, create): (String, String) = self
+            .0
+            .query_first(sql)
+            .map_err(mysql_error)?
+            .ok_or(INVALID_ROW)?;
+        Ok(transfer::Ddl {
+            create,
+            after: vec![],
+        })
+    }
+
+    fn generated(&mut self, table: &Table) -> Result<Vec<String>> {
+        self.0
+            .exec(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+            AND TABLE_NAME=? AND GENERATION_EXPRESSION <> ''",
+                (&table.name,),
+            )
+            .map_err(mysql_error)
+    }
+
+    fn prepare_import(&mut self, table: &Table) -> Result<()> {
+        let ok: Option<u8> = self
+            .0
+            .exec_first(
+                "SELECT ENGINE='InnoDB' FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
+                (&table.name,),
+            )
+            .map_err(mysql_error)?;
+        if ok != Some(1) {
+            return Err("仅支持向 InnoDB 表事务导入".into());
+        }
+        self.0
+            .query_drop(
+                "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@sql_mode,''), 'STRICT_ALL_TABLES')",
+            )
+            .map_err(mysql_error)
+    }
+
+    fn insert(
+        &mut self,
+        sql: &str,
+        params: Vec<Cell>,
+    ) -> std::result::Result<u64, transfer::InsertFailure> {
+        use transfer::InsertFailure::*;
+        check_bindings(&params)?;
+        self.0.exec_drop(sql, params).map_err(|err| match &err {
+            mysql::Error::MySqlError(e)
+                if matches!(
+                    e.code,
+                    1048 | 1062 | 1264 | 1265 | 1292 | 1364 | 1366 | 1406 | 1452 | 3140 | 3819
+                ) =>
+            {
+                Row(mysql_error(err))
+            }
+            _ => Fatal(mysql_error(err)),
+        })?;
+        Ok(self.0.affected_rows())
     }
 }

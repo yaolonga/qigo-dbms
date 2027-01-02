@@ -45,6 +45,7 @@ fn disconnected_binary_has_no_grants_and_separates_stdout_from_audit() {
         [
             "list_connections", "list_tables", "describe_table", "run_query",
             "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+            "list_databases", "list_collections", "collection_stats", "list_indexes", "find_documents", "aggregate",
         ]
     );
     assert_eq!(replies[2]["result"]["isError"], false);

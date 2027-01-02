@@ -5,16 +5,21 @@ edition = "2021"
 
 [dependencies]
 db-core = { path = "../db-core" }
+db-transfer = { path = "../db-transfer" }
+db-io = { path = "../db-io" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 fallible-iterator = "0.3"
 mysql = { version = "26", default-features = false, features = ["minimal-rust", "native-tls"] }
 tokio-postgres = "0.7"
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 postgres-native-tls = "0.5"
 native-tls = "0.2"
 bytes = "1"
+hex = "0.4"
 redis = { version = "0.32.7", default-features = false, features = ["tls-native-tls"] }
+mongodb = { version = "3.3", default-features = false, features = ["compat-3-3-0", "bson-2", "rustls-tls"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 tempfile = "3"

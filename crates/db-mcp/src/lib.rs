@@ -1,7 +1,7 @@
 //! Stdio MCP adapter. Only the trusted host can grant or revoke access.
 mod frame;
 mod rpc;
-mod sql;
+use db_core::sql_policy as sql;
 mod tools;
 
 use db_core::{Profile, Request, Response};
@@ -69,6 +69,13 @@ impl<E: Executor, W: Write> Server<E, W> {
         {
             return Err("Unknown, ambiguous or changed profile".into());
         }
+        // The MongoDB adapter exposes no writes. Advertise and audit the same
+        // effective permission that is passed to the host executor.
+        let access = if approved.driver == db_core::Driver::Mongodb {
+            Access::ReadOnly
+        } else {
+            access
+        };
         self.grants.insert(
             approved.id.clone(),
             Grant {

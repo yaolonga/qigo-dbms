@@ -11,7 +11,9 @@ fn with_db() -> (tempfile::TempDir, Profile) {
         user: "".into(),
         database: dir.path().join("test.db").to_str().unwrap().into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     };
     (dir, profile)
@@ -330,4 +332,120 @@ fn query_error_types_and_limit() {
     let g=grid(run("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<1001) SELECT x FROM r").unwrap());
     assert!(g.truncated);
     assert_eq!(g.rows.len(), MAX_ROWS);
+}
+
+#[test]
+fn foreign_keys_resolve_composites_case_and_implicit_pk() {
+    let (_dir, p) = with_db();
+    exec(&p, "CREATE TABLE Parent(a, b, PRIMARY KEY(b,a))");
+    exec(
+        &p,
+        "CREATE TABLE child(x,y,z, FOREIGN KEY(X,y) REFERENCES parent,
+              FOREIGN KEY(y,z) REFERENCES Parent(a,B))",
+    );
+    let read =
+        |offset| grid(db_drivers::run(&p, None, "main", Request::ForeignKeys { offset }).unwrap());
+    let all = read(0);
+    assert_eq!(all.rows.len(), 4);
+    let mut pairs = vec![];
+    for row in &all.rows {
+        assert_eq!(row[1].as_deref(), Some("child"));
+        assert_eq!(row[5].as_deref(), Some("Parent"));
+        pairs.push((row[3].as_deref().unwrap(), row[6].as_deref().unwrap()));
+    }
+    assert!(pairs.windows(2).any(|p| p == [("x", "b"), ("y", "a")]));
+    assert!(pairs.windows(2).any(|p| p == [("y", "a"), ("z", "b")]));
+    assert_eq!(read(1).rows, all.rows[1..]);
+}
+
+#[test]
+fn prepared_select_matches_only_bound_values_and_keeps_main_scope() {
+    use serde_json::json;
+    let (_dir, p) = with_db();
+    exec(&p, "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT)");
+    exec(&p, "CREATE TABLE items(pid INTEGER, qty INTEGER)");
+    exec(
+        &p,
+        "INSERT INTO parent VALUES (1,'顾客'),(2,'O''Brien'' OR 1=1 --')",
+    );
+    exec(&p, "INSERT INTO items VALUES (1,9),(2,3),(2,4)");
+    exec(&p, "CREATE TEMP TABLE parent(foo)");
+    let name = json!({"table":0,"name":"name"});
+    let v = json!({
+        "from":{"name":"parent","schema":"","view":false},
+        "columns":[{"field":name},{"field":{"table":1,"name":"qty"},"aggregate":"SUM"}],
+        "joins":[{"table":{"name":"items","schema":"","view":false},"left":false,
+             "on":[{"source":{"table":0,"name":"id"},"column":"pid"}]}],
+        "groups":[{"any":false,"rules":[{"field":name,"op":"eq","value":"O'Brien' OR 1=1 --"}]}],
+        "limit":10
+    });
+    let read = |kind| {
+        db_drivers::run(
+            &p,
+            None,
+            "main",
+            serde_json::from_value(json!({"kind":kind,"plan":v})).unwrap(),
+        )
+        .unwrap()
+    };
+    let Response::Prepared(q) = read("previewSelect") else {
+        panic!()
+    };
+    assert!(!q.sql.contains("O'Brien"));
+    assert_eq!(q.params, ["O'Brien' OR 1=1 --"]);
+    let data = grid(read("runSelect"));
+    assert_eq!(
+        data.rows,
+        vec![vec![Some(q.params[0].clone()), Some("7".into())]]
+    );
+}
+
+#[test]
+fn foreign_keys_respect_unique_composites_but_not_partial_indexes() {
+    let (_dir, p) = with_db();
+    exec(&p, "CREATE TABLE parent(a, b, PRIMARY KEY(a,b))");
+    exec(
+        &p,
+        "CREATE TABLE child(x,y,z,FOREIGN KEY(x,y) REFERENCES parent)",
+    );
+    let unique = || {
+        grid(db_drivers::run(&p, None, "main", Request::ForeignKeys { offset: 0 }).unwrap())
+            .rows
+            .into_iter()
+            .map(|r| r[7].clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    exec(
+        &p,
+        "CREATE UNIQUE INDEX partial_key ON child(x,y) WHERE z=1",
+    );
+    exec(&p, "CREATE UNIQUE INDEX bigger_key ON child(x,y,z)");
+    assert_eq!(unique(), ["0", "0"]);
+    exec(&p, "CREATE UNIQUE INDEX full_key ON child(y,x)");
+    assert_eq!(unique(), ["1", "1"]);
+}
+
+#[test]
+fn foreign_key_pages_keep_the_component_at_the_grid_boundary() {
+    let (_dir, p) = with_db();
+    let db = rusqlite::Connection::open(&p.database).unwrap();
+    let mut script =
+        String::from("BEGIN; CREATE TABLE target(a INTEGER PRIMARY KEY, b, UNIQUE(a,b));");
+    for i in 0..999 {
+        script.push_str(&format!("CREATE TABLE child{i}(x REFERENCES target(a));"));
+    }
+    script.push_str("CREATE TABLE last(x,y,FOREIGN KEY(x,y) REFERENCES target(a,b)); COMMIT;");
+    db.execute_batch(&script).unwrap();
+    drop(db);
+    let page =
+        |offset| grid(db_drivers::run(&p, None, "main", Request::ForeignKeys { offset }).unwrap());
+    let first = page(0);
+    assert!(first.truncated);
+    assert_eq!(first.rows.len(), 1000);
+    let next = page(1000);
+    assert!(!next.truncated);
+    assert_eq!(next.rows.len(), 1);
+    assert_eq!(first.rows[999][0..3], next.rows[0][0..3]);
+    assert_eq!(first.rows[999][3].as_deref(), Some("x"));
+    assert_eq!(next.rows[0][3].as_deref(), Some("y"));
 }

@@ -1,5 +1,14 @@
+import { demoTopology, type RedisTopology } from './redis'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { sampleProfiles, type Profile, type Target, type Request, type Reply } from './model'
+import {
+  sampleProfiles,
+  type Profile,
+  type Target,
+  type Request,
+  type Reply,
+  type MongoOperation,
+  type MongoReply,
+} from './model'
 
 export const demo = !isTauri()
 const storageKey = 'qigo.demo.profiles.v1'
@@ -23,9 +32,9 @@ export async function remove(id: string) {
   worker?.postMessage({ remove: id })
 }
 
-export async function testConnection(profile: Profile, password?: string): Promise<void> {
-  if (demo) return
-  await invoke('test_connection', { profile, password: password ?? null })
+export async function testConnection(profile: Profile, password?: string): Promise<RedisTopology | null> {
+  if (demo) return profile.driver === 'redis' ? demoTopology(profile) : null
+  return invoke('test_connection', { profile, password: password ?? null })
 }
 
 // A worker keeps long-running demonstration SQL off the UI thread.
@@ -60,4 +69,10 @@ export async function request<R extends Request>(target: Target, request: R): Pr
   const profile = (await profiles()).find((p) => p.id === target.id)
   if (!profile) throw Error('请先选择一个连接')
   return browserRequest(profile, target.database, request) as Promise<Reply[R['kind']]>
+}
+
+export function mongoRequest<O extends MongoOperation>(target: Target, operation: O) {
+  return request(target, { kind: 'mongo', database: target.database, operation }) as Promise<
+    MongoReply[O['action']]
+  >
 }

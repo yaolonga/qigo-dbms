@@ -1,0 +1,133 @@
+.rel-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.rel-tools,
+.er-info,
+.er-actions,
+.rel-tools label,
+.er-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rel-tools,
+.er-info {
+  padding: 9px 14px;
+  flex-wrap: wrap;
+  background: var(--tool);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.rel-tools label {
+  cursor: pointer;
+  gap: 4px;
+  white-space: nowrap;
+}
+.rel-panel input[type='checkbox'] {
+  accent-color: var(--primary);
+}
+.rel-panel select,
+.rel-panel input:not([type='checkbox']),
+.er-search {
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  height: 30px;
+  padding: 0 8px;
+  max-width: 210px;
+}
+.rel-panel input:focus,
+.er-search:focus-within {
+  border-color: var(--accent);
+}
+.rel-panel .active {
+  color: var(--accent);
+  background: var(--selected);
+}
+.er-search {
+  width: 165px;
+  position: relative;
+  color: var(--sub);
+}
+.er-search .menu {
+  left: 0;
+  right: auto;
+  top: 34px;
+  min-width: 200px;
+  max-width: 300px;
+  max-height: 250px;
+  overflow: auto;
+}
+.er-search .menu button {
+  justify-content: flex-start;
+}
+.rel-panel .er-search input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+}
+.er-info {
+  padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+  gap: 14px;
+}
+.er-info strong {
+  color: var(--label);
+  font-weight: 500;
+}
+.rel-warning {
+  color: var(--orange);
+  padding: 5px 12px;
+  overflow: auto;
+  max-height: 72px;
+  word-break: break-all;
+  user-select: text;
+}
+.er-board {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--base);
+  background-image: radial-gradient(var(--line) 0.9px, transparent 1px);
+  background-size: 18px 18px;
+}
+.er-canvas {
+  display: block;
+  cursor: grab;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.er-canvas:active {
+  cursor: grabbing;
+}
+.er-node {
+  outline: none;
+}
+.er-node:focus-visible rect:first-child {
+  stroke: var(--accent);
+  stroke-width: 3px;
+}
+.er-actions {
+  position: absolute;
+  bottom: 12px;
+  right: 12px;
+  gap: 1px;
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 3px 12px #0002;
+}
+.er-actions button {
+  font-size: 12px;
+  padding: 0 7px;
+}

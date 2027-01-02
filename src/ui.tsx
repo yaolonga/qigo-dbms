@@ -1,9 +1,16 @@
+import { RedisNodes } from './RedisNodes'
+import { modeLabel, redisProfile, type RedisTopology } from './redis'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  Activity,
+  ArrowLeftRight,
+  GitCompareArrows,
   Check,
   ChevronDown,
   CircleHelp,
   Clock3,
+  Network,
+  ListFilter,
   Eye,
   EyeOff,
   FilePlus2,
@@ -18,6 +25,8 @@ import mysql from 'simple-icons/icons/mysql.svg'
 import postgres from 'simple-icons/icons/postgresql.svg'
 import sqlite from 'simple-icons/icons/sqlite.svg'
 import redis from 'simple-icons/icons/redis.svg'
+import mongodb from 'simple-icons/icons/mongodb.svg'
+import { parseMongoUri, validMongoDatabase } from './mongo'
 import { drivers, type Driver, type Profile } from './model'
 import { filterHistory, type HistorySort, type HistoryStatus, type LogEntry } from './historyFilter'
 import { demo, testConnection } from './api'
@@ -27,7 +36,7 @@ export const themes = { dark: '深海蓝', ink: '曜石黑', light: '晴空白',
 export type Theme = keyof typeof themes
 
 export function DriverIcon({ driver, size = 19 }: { driver: Driver; size?: number }) {
-  const url = 'url(' + { mysql, postgres, sqlite, redis }[driver] + ')'
+  const url = 'url(' + { mysql, postgres, sqlite, redis, mongodb }[driver] + ')'
   return (
     <i
       aria-label={drivers[driver]}
@@ -78,12 +87,23 @@ export function Modal({
 const defaults = (driver: Driver) => ({
   driver,
   host: driver === 'sqlite' ? '' : '127.0.0.1',
-  port: driver === 'mysql' ? 3306 : driver === 'postgres' ? 5432 : driver === 'redis' ? 6379 : 0,
+  port:
+    driver === 'mysql'
+      ? 3306
+      : driver === 'postgres'
+        ? 5432
+        : driver === 'redis'
+          ? 6379
+          : driver === 'mongodb'
+            ? 27017
+            : 0,
   database: driver === 'postgres' ? 'postgres' : '',
   user: driver === 'mysql' ? 'root' : driver === 'postgres' ? 'postgres' : '',
-  tls: driver !== 'sqlite' && driver !== 'redis',
-  db_index: driver === 'redis' ? 0 : 0,
-  timeout_ms: driver === 'redis' ? 8000 : 0,
+  tls: driver === 'mysql' || driver === 'postgres',
+  redis: undefined,
+  authSource: driver === 'mongodb' ? 'admin' : undefined,
+  db_index: 0,
+  timeout_ms: driver === 'redis' || driver === 'mongodb' ? 8000 : 0,
 })
 
 export function ProfileModal({
@@ -111,27 +131,66 @@ export function ProfileModal({
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [topology, setTopology] = useState<RedisTopology | null>(null)
   const [testResult, setTestResult] = useState('')
   const file = form.driver === 'sqlite'
   const redisConnection = form.driver === 'redis'
-  const change = (patch: Partial<Profile>) => set((prev) => ({ ...prev, ...patch }))
+  const mongo = form.driver === 'mongodb'
+  const optionalUser = redisConnection || mongo
+  const uri = useRef<HTMLInputElement>(null)
+  const change = (patch: Partial<Profile>) => {
+    setTestResult('')
+    setError('')
+    set((prev) => ({ ...prev, ...patch }))
+  }
+  function checkedProfile(): Profile {
+    let profile = {
+      ...form,
+      name: form.name.trim(),
+      host: form.host.trim(),
+      database: form.database.trim(),
+    }
+    if (redisConnection) profile = redisProfile(profile)
+    if (!profile.name) throw Error('请输入连接名称')
+    if (file && !profile.database) throw Error('请输入 SQLite 文件路径')
+    if (!file && (!profile.host || (!optionalUser && !form.user.trim())))
+      throw Error('请填写主机和所需的用户名')
+    if (!file && /[@/]/.test(profile.host)) throw Error('主机仅填写地址，请将账号和密码填入对应字段')
+    if (!file && (!Number.isInteger(profile.port) || profile.port < 1 || profile.port > 65535))
+      throw Error('端口须为 1 到 65535 的整数')
+    if (mongo) {
+      if (uri.current?.value) throw Error('请先解析或清空 URI')
+      if (password && !form.user.trim()) throw Error('使用密码时请填写用户名')
+      if (form.user.includes('://') || (form.user.includes(':') && form.user.includes('@')))
+        throw Error('用户名中不能包含连接串')
+      profile.authSource = form.authSource?.trim() || 'admin'
+      if (
+        !validMongoDatabase(profile.authSource) ||
+        (profile.database && !validMongoDatabase(profile.database))
+      ) {
+        throw Error('默认库或认证库名称无效')
+      }
+      if (
+        profile.timeout_ms &&
+        (!Number.isInteger(profile.timeout_ms) || profile.timeout_ms < 100 || profile.timeout_ms > 120000)
+      ) {
+        throw Error('超时须为 100 到 120000 毫秒')
+      }
+    }
+    return profile
+  }
   return (
-    <Modal title={deleting ? '删除连接' : current ? '编辑连接' : '新建连接'} close={close}>
+    <Modal wide={!deleting} title={deleting ? '删除连接' : current ? '编辑连接' : '新建连接'} close={close}>
       <form
+        inert={testing}
+        onChange={() => setTestResult('')}
         onSubmit={async (e) => {
           e.preventDefault()
           setBusy(true)
           try {
             if (deleting) await remove(form.id)
             else {
-              if (!form.name.trim()) throw Error('请输入连接名称')
-              if (file && !form.database.trim()) throw Error('请输入 SQLite 文件路径')
-              if (!file && (!form.host.trim() || (!redisConnection && !form.user.trim()))) throw Error('请填写主机和用户名')
-              if (!file && /[@/]/.test(form.host)) throw Error('主机仅填写地址，请将账号和密码填入对应字段')
-              await save(
-                { ...form, name: form.name.trim(), host: form.host.trim(), database: form.database.trim() },
-                file ? '' : password,
-              )
+              await save(checkedProfile(), file ? '' : password)
             }
             close()
           } catch (e) {
@@ -185,28 +244,124 @@ export function ProfileModal({
               </label>
             ) : (
               <>
-                <div className="pair">
+                {mongo && (
+                  <details className="mongo-uri">
+                    <summary>从 MongoDB URI 填入（可选）</summary>
+                    <div className="pair">
+                      <input
+                        aria-label="MongoDB URI"
+                        type="password"
+                        ref={uri}
+                        autoComplete="off"
+                        placeholder="单主机 mongodb:// 地址，仅用于解析"
+                      />
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => {
+                          try {
+                            const parsed = parseMongoUri(uri.current!.value)
+                            change(parsed.fields)
+                            setPassword(parsed.password)
+                            reveal(false)
+                            uri.current!.value = ''
+                          } catch (e) {
+                            setError(String(e))
+                          }
+                        }}
+                      >
+                        解析 URI
+                      </button>
+                    </div>
+                  </details>
+                )}
+                {redisConnection && (
                   <label>
-                    主机
-                    <input required value={form.host} onChange={(e) => change({ host: e.target.value })} />
+                    Redis 模式
+                    <select
+                      aria-label="Redis 模式"
+                      className="redis-mode"
+                      value={form.redis?.mode ?? 'standalone'}
+                      onChange={(e) => {
+                        const mode = e.target.value
+                        change({
+                          redis:
+                            mode === 'cluster'
+                              ? { mode, nodes: [''] }
+                              : mode === 'sentinel'
+                                ? { mode, nodes: [''], master: '' }
+                                : undefined,
+                          db_index: mode === 'cluster' ? 0 : form.db_index,
+                          host: '127.0.0.1',
+                          port: 6379,
+                        })
+                      }}
+                    >
+                      {Object.entries(modeLabel).map(([mode, label]) => (
+                        <option key={mode} value={mode}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
                   </label>
-                  <label>
-                    端口
-                    <input
-                      required
-                      type="number"
-                      min={1}
-                      max={65535}
-                      value={form.port || ''}
-                      onChange={(e) => change({ port: Number(e.target.value) })}
-                    />
-                  </label>
-                </div>
+                )}
+                {redisConnection && form.redis ? (
+                  <>
+                    <label>
+                      {form.redis.mode === 'cluster' ? '集群节点' : '哨兵节点'}（每行一个 主机:端口）
+                      <textarea
+                        required
+                        value={form.redis.nodes.join('\n')}
+                        placeholder={
+                          form.redis.mode === 'cluster'
+                            ? 'cache-1:7000\ncache-2:7001'
+                            : 'sentinel-1:26379\nsentinel-2:26379'
+                        }
+                        onChange={(e) =>
+                          change({ redis: { ...form.redis!, nodes: e.target.value.split('\n') } })
+                        }
+                      />
+                    </label>
+                    {form.redis.mode === 'sentinel' && (
+                      <label>
+                        主节点名
+                        <input
+                          required
+                          value={form.redis.master}
+                          placeholder="mymaster"
+                          onChange={(e) =>
+                            change({
+                              redis: { mode: 'sentinel', nodes: form.redis!.nodes, master: e.target.value },
+                            })
+                          }
+                        />
+                      </label>
+                    )}
+                  </>
+                ) : (
+                  <div className="pair">
+                    <label>
+                      主机
+                      <input required value={form.host} onChange={(e) => change({ host: e.target.value })} />
+                    </label>
+                    <label>
+                      端口
+                      <input
+                        required
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={form.port || ''}
+                        onChange={(e) => change({ port: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
+                )}
                 <label>
-                  {redisConnection ? '用户名（可选）' : '用户名'}
+                  {optionalUser ? '用户名（可选）' : '用户名'}
                   <input
                     autoComplete="off"
-                    required={!redisConnection}
+                    required={!optionalUser}
                     value={form.user}
                     onChange={(e) => change({ user: e.target.value })}
                   />
@@ -236,14 +391,29 @@ export function ProfileModal({
                   <input
                     type={redisConnection ? 'number' : 'text'}
                     min={redisConnection ? 0 : undefined}
-                    value={redisConnection ? form.db_index : form.database}
+                    disabled={form.redis?.mode === 'cluster'}
+                    value={redisConnection ? (form.db_index ?? 0) : form.database}
                     placeholder={redisConnection ? '0' : '可选'}
                     onChange={(e) =>
-                      change(redisConnection ? { db_index: Math.max(0, Number(e.target.value)) } : { database: e.target.value })
+                      change(
+                        redisConnection
+                          ? { db_index: Math.max(0, Number(e.target.value)) }
+                          : { database: e.target.value },
+                      )
                     }
                   />
                 </label>
-                {redisConnection && (
+                {mongo && (
+                  <label>
+                    认证库（authSource）
+                    <input
+                      value={form.authSource ?? ''}
+                      placeholder="admin"
+                      onChange={(e) => change({ authSource: e.target.value })}
+                    />
+                  </label>
+                )}
+                {optionalUser && (
                   <label>
                     连接超时（毫秒）
                     <input
@@ -261,19 +431,28 @@ export function ProfileModal({
                     checked={form.tls}
                     onChange={(e) => change({ tls: e.target.checked })}
                   />
-                  {redisConnection ? '使用 TLS 并验证服务器证书' : '使用 TLS 并验证服务器证书'}
+                  使用 TLS 并验证服务器证书
                 </label>
               </>
             )}
-          <p className="note">
+            <p className="note">
               {demo
                 ? '演示模式仅使用内存示例库，忽略密码，不访问外部数据库。'
-                : '密码仅在本次运行中保留。更改主机、端口、账号或 TLS 设置后请重新输入。'}
+                : '密码仅在本次运行中保留。更改主机、端口、节点、模式、主节点名、账号、认证库或 TLS 后请重新输入。'}
             </p>
           </>
         )}
         {error && <p className="error">{error}</p>}
-        {testResult && <p className={testResult.startsWith('连接成功') ? 'success' : 'error'}>{testResult}</p>}
+        {testResult && (
+          <p
+            className={
+              testResult.startsWith('连接成功') || testResult.startsWith('演示参数') ? 'success' : 'error'
+            }
+          >
+            {testResult}
+          </p>
+        )}
+        {testResult && topology && !deleting && <RedisNodes data={topology} />}
         <div className="actions">
           {current && !deleting && (
             <button type="button" className="danger" onClick={() => confirmDelete(true)}>
@@ -295,16 +474,10 @@ export function ProfileModal({
                 setTestResult('')
                 setError('')
                 try {
-                  if (!form.name.trim()) throw Error('请输入连接名称')
-                  if (file && !form.database.trim()) throw Error('请输入 SQLite 文件路径')
-                  if (!file && (!form.host.trim() || (!redisConnection && !form.user.trim()))) throw Error('请填写主机和用户名')
-                  if (!file && /[@/]/.test(form.host)) throw Error('主机仅填写地址，请将账号和密码填入对应字段')
-                  await testConnection(
-                    { ...form, name: form.name.trim(), host: form.host.trim(), database: form.database.trim() },
-                    file ? '' : password,
-                  )
-                  setTestResult('连接成功')
+                  setTopology(await testConnection(checkedProfile(), file ? '' : password))
+                  setTestResult(demo ? '演示参数校验通过，未连接服务器' : '连接成功')
                 } catch (e) {
+                  setTopology(null)
                   setTestResult(String(e))
                 } finally {
                   setTesting(false)
@@ -314,7 +487,7 @@ export function ProfileModal({
               {testing ? '测试中…' : '测试连接'}
             </button>
           )}
-          <button className={deleting ? 'destructive' : 'primary'} disabled={busy}>
+          <button className={deleting ? 'destructive' : 'primary'} disabled={busy || testing}>
             {deleting ? '确认删除' : '保存连接'}
           </button>
         </div>
@@ -454,10 +627,16 @@ function HistoryModal({ history, profiles, restore, clear, close }: HistoryProps
 export function Header({
   add,
   query,
+  transfer,
+  openTool,
+  monitor,
   ...historyProps
 }: HistoryProps & {
   add: () => void
   query: () => void
+  transfer?: () => void
+  monitor?: () => void
+  openTool?: (tool: 'er' | 'builder' | 'sync') => void
 }) {
   const [theme, setTheme] = useState<Theme>(() => {
     const key = localStorage.getItem('qigo.theme') as Theme
@@ -484,13 +663,33 @@ export function Header({
         <FilePlus2 />
         新建查询
       </button>
+      <button onClick={() => openTool?.('er')} disabled={!openTool} title="查看当前库的表关系">
+        <Network />
+        ER 图
+      </button>
+      <button onClick={() => openTool?.('builder')} disabled={!openTool} title="可视化构建 SELECT">
+        <ListFilter />
+        查询构建器
+      </button>
+      <button onClick={transfer} disabled={!transfer} title="选择关系数据库后导入或导出文件">
+        <ArrowLeftRight />
+        导入导出
+      </button>
+      <button onClick={() => openTool?.('sync')} disabled={!openTool} title="结构对比与数据同步">
+        <GitCompareArrows />
+        数据同步
+      </button>
+      <button onClick={monitor} disabled={!monitor} title="查看当前连接的性能与慢查询">
+        <Activity />
+        性能监控
+      </button>
       <button onClick={() => setPopup('history')}>
         <History />
         查询历史
       </button>
       <span className="grow" />
       {demo && (
-        <span className="demo" title="使用浏览器内存中的 SQLite 示例数据">
+        <span className="demo" title="仅使用浏览器内存中的演示数据">
           <FlaskConical />
           演示模式
         </span>
@@ -536,9 +735,11 @@ export function Header({
               <kbd>Ctrl / ⌘ + Enter</kbd> 执行选区或整段
               SQL。每次请求独立连接，建议一次执行一条语句，结果最多显示 1,000 行。
             </p>
+            <p>打开 MongoDB 集合后可用 JSON 过滤、排序和投影。聚合管道使用 JSON 数组，所有操作只读。</p>
+            <p>选择关系数据库或表后，点「导入导出」预览文件、映射列或转储多张表。</p>
             <p>拖动编辑器下边缘调整高度。点击结果列头可在已加载数据中排序。</p>
             {demo && (
-              <p>演示中的所有连接均使用 SQLite 语法，刷新页面会重置示例数据。桌面应用可连接真实数据库。</p>
+              <p>演示中的 SQL 使用 SQLite 语法。Redis 和 MongoDB 使用独立的示例数据，刷新页面即可重置。</p>
             )}
           </div>
         </Modal>

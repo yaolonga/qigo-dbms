@@ -1,3 +1,8 @@
+import { demoReport } from './monitor'
+import { demoTopology, redisSlot } from './redis'
+import type { Prepared } from './select'
+import { sqlAction } from './demoCodec'
+import { mongoDatabases, mongoDemo } from './mongoDemo'
 import initSqlJs, { type Database, type SqlValue, type Statement } from 'sql.js'
 import wasm from 'sql.js/dist/sql-wasm.wasm?url'
 import {
@@ -26,6 +31,9 @@ function redisData(profileId: string, database: string) {
       ['scores', { kind: 'zset', value: 'alice = 98\nbob = 91', ttl_ms: -1 }],
       ['events', { kind: 'stream', value: '[1-0, action, login]\n[2-0, action, browse]', ttl_ms: -1 }],
     ])
+    if (profileId === 'cache-cluster')
+      for (let i = 0; i < 60; i++)
+        entries.set('user:{' + i + '}:name', { kind: 'string', value: '用户 ' + i, ttl_ms: -1 })
     redisEntries.set(key, entries)
   }
   return entries
@@ -35,15 +43,19 @@ const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"'
 function seed(db: Database) {
   db.run(`
     CREATE TABLE customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,city TEXT,email TEXT);
-    CREATE TABLE products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,price DECIMAL(10,2),stock INTEGER);
+    CREATE TABLE products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,price DECIMAL(10,2),stock INTEGER,
+      category_id INTEGER REFERENCES categories(id));
     CREATE TABLE orders(id INTEGER PRIMARY KEY,customer TEXT NOT NULL,product TEXT NOT NULL,
-      amount DECIMAL(10,2) NOT NULL,status TEXT NOT NULL,city TEXT,created_at DATETIME NOT NULL);
+      amount DECIMAL(10,2) NOT NULL,status TEXT NOT NULL,city TEXT,created_at DATETIME NOT NULL,
+      customer_id INTEGER NOT NULL REFERENCES customers(id));
     CREATE INDEX idx_orders_created ON orders(created_at DESC);
     CREATE INDEX idx_orders_status ON orders(status,city);
     CREATE TABLE categories(id INTEGER PRIMARY KEY,name TEXT UNIQUE);
-    CREATE TABLE order_items(id INTEGER PRIMARY KEY,order_id INTEGER,quantity INTEGER);
-    CREATE TABLE payments(id INTEGER PRIMARY KEY,order_id INTEGER,amount DECIMAL(10,2),method TEXT);
-    CREATE TABLE reviews(id INTEGER PRIMARY KEY,customer TEXT,score INT,content TEXT);
+    CREATE TABLE order_items(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),quantity INTEGER,
+      product_id INTEGER REFERENCES products(id));
+    CREATE TABLE payments(id INTEGER PRIMARY KEY,order_id INTEGER UNIQUE REFERENCES orders(id),amount DECIMAL(10,2),method TEXT);
+    CREATE TABLE reviews(id INTEGER PRIMARY KEY,customer TEXT,score INT,content TEXT,
+      customer_id INTEGER REFERENCES customers(id),reviewer_id INTEGER REFERENCES users(id));
     CREATE TABLE users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,role TEXT);
     CREATE VIEW completed_orders AS SELECT * FROM orders WHERE status='已完成';
     CREATE VIEW city_sales AS SELECT city,SUM(amount) AS sales FROM orders GROUP BY city;
@@ -94,9 +106,9 @@ function seed(db: Database) {
       cities[i],
       'user' + (i + 1) + '@example.com',
     ])
-    db.run('INSERT INTO products VALUES (?,?,?,?)', [i + 1, ...products[i], 58 + i * 7])
+    db.run('INSERT INTO products VALUES (?,?,?,?,?)', [i + 1, ...products[i], 58 + i * 7, (i % 3) + 1])
   })
-  const insert = db.prepare('INSERT INTO orders VALUES (?,?,?,?,?,?,?)')
+  const insert = db.prepare('INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)')
   for (let i = 0; i < 137; i++) {
     const [product, amount] = products[i % 16]
     const person = (i + Math.floor(i / 16) * 3) % 16
@@ -109,12 +121,13 @@ function seed(db: Database) {
       states[i % states.length],
       cities[person],
       date.toISOString().slice(0, 19).replace('T', ' '),
+      person + 1,
     ])
   }
   insert.free()
-  db.run(`INSERT INTO order_items(order_id,quantity) SELECT id,1 FROM orders;
+  db.run(`INSERT INTO order_items(order_id,quantity,product_id) SELECT o.id,1,p.id FROM orders o JOIN products p ON o.product=p.name;
     INSERT INTO payments(order_id,amount,method) SELECT id,amount,'在线支付' FROM orders WHERE status='已完成';
-    INSERT INTO reviews(customer,score,content) SELECT customer,5,'使用体验很好' FROM orders WHERE status='已完成';`)
+    INSERT INTO reviews(customer,score,content,customer_id,reviewer_id) SELECT customer,5,'使用体验很好',customer_id,id%3+1 FROM orders WHERE status='已完成';`)
 }
 
 function describe(db: Database, table: Relation): Structure {
@@ -146,9 +159,10 @@ type PreciseStatement = Statement & {
 }
 const asCell = (v: SqlValue | bigint) =>
   v === null ? null : v instanceof Uint8Array ? '[二进制 · ' + v.length + ' 字节]' : String(v)
-function query(db: Database, sql: string): Grid {
+function query(db: Database, sql: string, params?: string[]): Grid {
   let grid: Grid | undefined
   for (const statement of db.iterateStatements(sql)) {
+    if (params) statement.bind(params)
     const columns = statement.getColumnNames()
     grid = { columns, rows: [], truncated: false }
     while (statement.step()) {
@@ -164,29 +178,77 @@ function query(db: Database, sql: string): Grid {
   return grid
 }
 
+const stoppedSessions = new Map<string, Set<string>>()
 async function execute(profile: Profile, database: string, r: Request) {
+  if (r.kind === 'monitor' || r.kind === 'stopSession') {
+    const scope = dbKey({ id: profile.id, database })
+    const stopped = stoppedSessions.get(scope) ?? new Set<string>()
+    const snapshot = demoReport(profile, database, stopped)
+    if (r.kind === 'monitor') return snapshot
+    if (!['mysql', 'postgres'].includes(profile.driver) || !r.target.confirmed)
+      throw Error('请先确认危险操作')
+    const row = snapshot.sessions.rows.find((row) => row[0] === r.target.row[0] && row[6] === r.target.row[6])
+    if (!row?.[0]) throw Error('会话已变化，请刷新')
+    stopped.add(row[0])
+    stoppedSessions.set(scope, stopped)
+    return
+  }
+  if (profile.driver === 'mongodb') {
+    if (r.kind === 'databases') return mongoDatabases(profile.database)
+    if (r.kind === 'mongo') return mongoDemo(r.database, r.operation)
+    throw Error('MongoDB 演示仅支持只读文档操作')
+  }
   const primary = initialDb(profile) || 'main'
   if (profile.driver === 'redis' && r.kind.startsWith('redis')) {
+    const topology = demoTopology(profile)
+    if (r.kind === 'redisTopology') return topology
     const entries = redisData(profile.id, database)
     if (r.kind === 'redisScan') {
       const pattern = r.pattern || '*'
-      const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')
+      const escaped = pattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replaceAll('*', '.*')
+        .replaceAll('?', '.')
       const matcher = new RegExp('^' + escaped + '$')
       const keys = [...entries.keys()].filter((key) => matcher.test(key))
-      const start = r.cursor
+      const start = Number(r.cursor)
       const rows = keys.slice(start, start + r.count).map((key) => ({ key, ...entries.get(key)! }))
       const cursor = start + rows.length < keys.length ? start + rows.length : 0
-      return { cursor, keys: rows.map(({ key, kind, ttl_ms }) => ({ key, kind, ttl_ms })) }
+      return {
+        cursor,
+        keys: rows.map(({ key, kind, ttl_ms }) => {
+          const slot = redisSlot(key)
+          const node =
+            topology.nodes.find((n) => n.slots.some(([a, b]) => a <= slot && slot <= b)) ?? topology.nodes[0]
+          return { key, kind, ttl_ms, node: node.address }
+        }),
+      }
     }
     if (r.kind === 'redisGetKey') {
       const entry = entries.get(r.key)
       if (!entry) throw Error('Redis 键不存在')
       const lines = entry.value.split('\n')
-      const values = entry.kind === 'string' ? [entry.value.slice(r.cursor, r.cursor + 64 * 1024)] : lines.slice(r.cursor, r.cursor + r.limit)
-      const next = entry.kind === 'string'
-        ? r.cursor + values[0].length < entry.value.length ? r.cursor + values[0].length : 0
-        : r.cursor + values.length < lines.length ? r.cursor + values.length : 0
-      return { key: r.key, kind: entry.kind, ttl_ms: entry.ttl_ms, value: values.join('\n'), cursor: next, truncated: next !== 0 }
+      const offset = Number(r.cursor)
+      const values =
+        entry.kind === 'string'
+          ? [entry.value.slice(offset, offset + 64 * 1024)]
+          : lines.slice(offset, offset + r.limit)
+      const next =
+        entry.kind === 'string'
+          ? offset + values[0].length < entry.value.length
+            ? offset + values[0].length
+            : 0
+          : offset + values.length < lines.length
+            ? offset + values.length
+            : 0
+      return {
+        key: r.key,
+        kind: entry.kind,
+        ttl_ms: entry.ttl_ms,
+        value: values.join('\n'),
+        cursor: next,
+        truncated: next !== 0,
+      }
     }
     if (r.kind === 'redisDeleteKey') {
       entries.delete(r.key)
@@ -195,16 +257,40 @@ async function execute(profile: Profile, database: string, r: Request) {
     if (r.kind === 'redisExpireKey') {
       const entry = entries.get(r.key)
       if (!entry) throw Error('Redis 键不存在')
+      if (!r.ttl_seconds) {
+        entries.delete(r.key)
+        return
+      }
       entry.ttl_ms = r.ttl_seconds === -1 ? -1 : r.ttl_seconds * 1000
       return undefined
     }
     if (r.kind === 'redisCommand') {
       const command = r.command.trim().split(/\s+/)
       const name = command[0]?.toUpperCase()
-      if (['FLUSHALL', 'FLUSHDB', 'SHUTDOWN', 'CONFIG', 'KEYS'].includes(name)) throw Error('危险 Redis 命令已拦截')
+      if (
+        [
+          'FLUSHALL',
+          'FLUSHDB',
+          'SHUTDOWN',
+          'CONFIG',
+          'KEYS',
+          'EVAL',
+          'SELECT',
+          'SLOWLOG',
+          'CLUSTER',
+          'SENTINEL',
+          'DEBUG',
+          'ACL',
+          'CLIENT',
+          'MONITOR',
+          'SCRIPT',
+        ].includes(name)
+      )
+        throw Error('危险 Redis 命令已拦截')
       if (name === 'PING') return { output: 'PONG', truncated: false }
       if (name === 'DBSIZE') return { output: String(entries.size), truncated: false }
-      if (name === 'GET' && command[1]) return { output: entries.get(command[1])?.value ?? '(nil)', truncated: false }
+      if (name === 'GET' && command[1])
+        return { output: entries.get(command[1])?.value ?? '(nil)', truncated: false }
       return { output: '演示模式未实现该命令', truncated: false }
     }
   }
@@ -217,13 +303,44 @@ async function execute(profile: Profile, database: string, r: Request) {
   if (!databases.has(key)) {
     const db = new SQL.Database()
     if (!database || database === primary) seed(db)
-    else
+    else if (database === 'report_db') {
+      seed(db)
+      // The comparison sandbox is intentionally one release behind shop_db.
+      db.run(`
+        DELETE FROM order_items WHERE order_id >= 10283;
+        DELETE FROM payments WHERE order_id >= 10283;
+        DELETE FROM orders WHERE id >= 10283;
+        UPDATE orders SET status='待核对' WHERE id BETWEEN 10278 AND 10280;
+        INSERT INTO orders SELECT id+5000,customer,product,amount,status,city,created_at,customer_id
+          FROM orders WHERE id IN (10281,10282);
+        DROP INDEX idx_orders_status;
+        CREATE INDEX idx_orders_status ON orders(city);
+        DROP INDEX idx_orders_created;
+        DROP TABLE reviews;
+        ALTER TABLE customers DROP COLUMN email;
+        ALTER TABLE customers ADD COLUMN legacy_tag TEXT DEFAULT '旧版';
+        CREATE TEMP TABLE previous_products AS SELECT * FROM products;
+        DROP TABLE products;
+        CREATE TABLE products(id INTEGER PRIMARY KEY,name TEXT,price DECIMAL(8,2) DEFAULT 0, stock INTEGER,category_id INTEGER);
+        INSERT INTO products SELECT * FROM previous_products;
+        DROP TABLE previous_products;
+        CREATE TABLE daily_stats(day DATE PRIMARY KEY, orders INTEGER);
+        INSERT INTO daily_stats VALUES ('2026-12-29',135);
+        CREATE TABLE notes(label TEXT);
+        INSERT INTO notes VALUES ('待核对'),('待核对');
+      `)
+    } else
       db.run(
-        "CREATE TABLE daily_stats(day DATE PRIMARY KEY, orders INTEGER); INSERT INTO daily_stats VALUES ('2026-12-29',137)",
+        "CREATE TABLE notes(label TEXT); INSERT INTO notes VALUES ('待核对'); CREATE TABLE daily_stats(day DATE PRIMARY KEY, orders INTEGER); INSERT INTO daily_stats VALUES ('2026-12-29',137)",
       )
     databases.set(key, db)
   }
   const db = databases.get(key)!
+  if (r.kind === 'previewSelect' || r.kind === 'runSelect') {
+    const prepared: Prepared = JSON.parse(await sqlAction('select', [profile.driver, r.plan]))
+    return r.kind === 'previewSelect' ? prepared : query(db, prepared.sql, prepared.params)
+  }
+  if (r.kind === 'foreignKeys') return query(db, await sqlAction('foreignKeys', r.offset))
   if (r.kind === 'query') return query(db, r.sql)
   if (r.kind === 'tables')
     return (
@@ -285,8 +402,9 @@ self.onmessage = async ({ data }) => {
         db.close()
         databases.delete(key)
       }
-    for (const key of redisEntries.keys())
-      if (JSON.parse(key)[0] === data.remove) redisEntries.delete(key)
+    for (const key of stoppedSessions.keys())
+      if (JSON.parse(key)[0] === data.remove) stoppedSessions.delete(key)
+    for (const key of redisEntries.keys()) if (JSON.parse(key)[0] === data.remove) redisEntries.delete(key)
     return
   }
   const { seq, profile, database, request } = data

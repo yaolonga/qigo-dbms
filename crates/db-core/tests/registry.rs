@@ -19,7 +19,9 @@ fn profile(id: &str) -> Profile {
         user: "fixture".into(),
         database: String::new(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     }
 }
@@ -466,4 +468,21 @@ fn shared_registry_serializes_writes_and_stale_edits_cannot_undo_deletion() {
         assert_eq!(registry.resolve(id).unwrap(), (profile(id), Some(format!("fake-{id}"))));
     }
     assert_eq!(open(&path).list(), registry.list());
+}
+
+#[test]
+fn redis_modes_round_trip_without_sharing_session_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("redis.json");
+    let mut registry = db_core::Registry::open(path.clone(), db_core::SessionSecrets::default()).unwrap();
+    let mut p = profile("cache");
+    p.driver = db_core::Driver::Redis;
+    p.redis = db_core::RedisMode::Cluster { nodes: vec!["node:7000".into()] };
+    let secret = ["temporary", "fixture"].concat();
+    registry.save(p.clone(), Some(secret.clone())).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
+    assert_eq!(db_core::Registry::open(path, db_core::SessionSecrets::default()).unwrap().list(), &[p.clone()]);
+    p.redis = db_core::RedisMode::Sentinel { nodes: vec!["node:26379".into()], master: "cache".into() };
+    registry.save(p, None).unwrap();
+    assert!(registry.resolve("cache").unwrap().1.is_none());
 }

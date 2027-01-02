@@ -15,7 +15,9 @@ fn check(user: &str, configured: &str, selected: &str, password: &str, expected:
         user: user.into(),
         database: configured.into(),
         tls: true,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     };
     let result = db_drivers::run(&p, Some(password), selected, Request::Tables);

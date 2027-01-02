@@ -30,7 +30,9 @@ impl Db {
             user: String::new(),
             database: dir.path().join("样本.db").to_str().unwrap().into(),
             tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
         };
         Self { dir, profile }

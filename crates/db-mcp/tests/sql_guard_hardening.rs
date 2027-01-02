@@ -60,7 +60,9 @@ fn session(driver: Driver, grant: Option<Access>, cases: &[(&str, Expected)]) {
         user: "fixture".into(),
         database: "fixture.db".into(),
         tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
     };
     let init = json!({

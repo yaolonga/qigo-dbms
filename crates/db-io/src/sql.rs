@@ -51,6 +51,8 @@ pub enum SqlType {
     Text,
     Number,
     Boolean,
+    /// Hex digits without delimiters for MySQL and SQLite dump literals.
+    Hex,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +83,7 @@ fn config<'a>(options: &ExportOptions<'a>) -> io::Result<SqlOptions<'a>> {
 }
 
 struct Batched {
+    override_identity: bool,
     dialect: Sql,
     size: usize,
 }
@@ -92,10 +95,20 @@ impl Sql {
     /// Stream up to `size` rows per INSERT. The default exporter keeps one
     /// statement per row. The batch exporter also emits a one-line comment.
     pub fn batched(self, size: usize) -> io::Result<impl Exporter> {
+        self.batch(size, false)
+    }
+
+    /// PostgreSQL accepts OVERRIDING SYSTEM VALUE even without identity
+    /// columns. Preserve explicit keys when restoring GENERATED ALWAYS.
+    pub fn dump_batches(self, size: usize) -> io::Result<impl Exporter> {
+        self.batch(size, self == Self::Postgres)
+    }
+
+    fn batch(self, size: usize, override_identity: bool) -> io::Result<Batched> {
         if !(1..=Self::MAX_BATCH_SIZE).contains(&size) {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid SQL batch size"));
         }
-        Ok(Batched { dialect: self, size })
+        Ok(Batched { dialect: self, size, override_identity })
     }
 
     /// Restrict explicit or inferred columns and encoded bytes per INSERT.
@@ -168,7 +181,7 @@ impl Exporter for Sql {
         row: &[Cell],
         out: &mut dyn Write,
     ) -> io::Result<()> {
-        self.encode_row(options, row, true, b"", b";\n", out)
+        self.encode_row(options, row, true, false, b"", b";\n", out)
     }
 }
 
@@ -193,7 +206,7 @@ impl Exporter for Batched {
             (_, true) => b";\n",
             (_, false) => b",\n",
         };
-        self.dialect.encode_row(options, row, first, prefix, b"", out)
+        self.dialect.encode_row(options, row, first, self.override_identity, prefix, b"", out)
     }
 
     fn finish(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -207,6 +220,7 @@ impl Sql {
         options: &ExportOptions<'_>,
         row: &[Cell],
         first: bool,
+        override_identity: bool,
         prefix: &[u8],
         suffix: &[u8],
         out: &mut dyn Write,
@@ -223,6 +237,10 @@ impl Sql {
                 SqlType::Text if text.contains('\0') => return Err(invalid("NUL in SQL string")),
                 SqlType::Number if !valid_number(text.as_bytes()) => {
                     return Err(invalid("invalid SQL number"));
+                }
+                SqlType::Hex if !matches!(self, Sql::Sqlite | Sql::Mysql)
+                    || text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    return Err(invalid("invalid SQL binary literal"));
                 }
                 SqlType::Boolean => {
                     boolean_literal(text)?;
@@ -248,7 +266,7 @@ impl Sql {
                 }
                 writer.quoted(column, quote)?;
             }
-            writer.put(b") VALUES ")?;
+            writer.put(if override_identity { b") OVERRIDING SYSTEM VALUE VALUES " } else { b") VALUES " })?;
         }
         writer.put(b"(")?;
         for (i, cell) in row.iter().enumerate() {
@@ -263,6 +281,11 @@ impl Sql {
                 SqlType::Text => writer.quoted(text, b'\'')?,
                 SqlType::Number => writer.put(text.as_bytes())?,
                 SqlType::Boolean => writer.put(boolean_literal(text)?)?,
+                SqlType::Hex => {
+                    writer.put(b"X'")?;
+                    writer.put(text.as_bytes())?;
+                    writer.put(b"'")?;
+                }
             }
         }
         writer.put(b")")?;

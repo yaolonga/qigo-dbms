@@ -160,9 +160,9 @@ impl From<Driver> for DatabaseKind {
             Driver::Mysql => Self::Mysql,
             Driver::Postgres => Self::Postgres,
             Driver::Sqlite => Self::Sqlite,
-            // Redis does not use SQL dialect generation. Keep this conversion
+            // Redis and MongoDB do not use SQL dialect generation. Keep this conversion
             // total for shared callers that only need a placeholder dialect.
-            Driver::Redis => Self::Sqlite,
+            Driver::Redis | Driver::Mongodb => Self::Sqlite,
         }
     }
 }
@@ -227,9 +227,20 @@ impl DatabaseKind {
 /// Stateless SQL strategy. All identifiers are single components of a name.
 pub trait Dialect: Sync {
     fn protocol(&self) -> Protocol;
+    fn monitor_sql(&self, section: crate::MonitorQuery) -> Result<&'static str> {
+        crate::monitor::sql(self.protocol(), section)
+    }
+    fn stop_sql(&self, action: crate::StopAction, id: u32) -> Result<String> {
+        crate::monitor::stop_sql(self.protocol(), action, id)
+    }
     /// Suggested port for a new connection. Never overrides a configured endpoint.
     fn default_port(&self) -> Option<u16>;
     fn metadata_sql(&self) -> &'static MetadataSql;
+    /// Ordered component rows: source schema/table, constraint id, source column,
+    /// target schema/table/column, unique source key (0/1). One extra row for truncation.
+    fn foreign_keys_sql(&self, offset: u32) -> String {
+        crate::relations::foreign_keys(self.protocol(), offset)
+    }
     /// Display hints for mapping native types to the text/NULL grid.
     fn type_notes(&self) -> &'static str;
 

@@ -15,13 +15,15 @@ const index = indexConnections(profiles)
 const ids = (result) => result.rows.map(({ profile }) => profile.id)
 const find = (keyword, kind = 'all') => searchConnections(index, { keyword, kind })
 
-test('空清单的全部和九种数据库计数均为零', () => {
+test('空清单的全部和十一种数据库计数均为零', () => {
   const empty = indexConnections([])
   const counts = {
     all: 0,
     mysql: 0,
     postgres: 0,
     sqlite: 0,
+    redis: 0,
+    mongodb: 0,
     dm: 0,
     kingbasees: 0,
     opengauss: 0,
@@ -88,7 +90,7 @@ test('国产库按自身种类计数，兼容协议及连接名称不改变归�
   sources.push(connection('plain', '达梦 TiDB', 'mysql'))
   const catalog = indexConnections(sources)
   const { counts } = searchConnections(catalog)
-  assert.equal(counts.all, 10)
+  assert.equal(counts.all, sources.length)
   for (const kind of connectionKinds) {
     const result = searchConnections(catalog, { kind })
     assert.deepEqual(new Set(ids(result)), new Set(kind === 'mysql' ? ['mysql', 'plain'] : [kind]))

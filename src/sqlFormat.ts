@@ -138,6 +138,7 @@ function protect(sql: string, driver: Driver | undefined, from: number, to: numb
 export function formatSql(sql: string, driver?: Driver, range?: { from: number; to: number }) {
   const { from, to } = range ?? { from: 0, to: sql.length }
   const input = sql.slice(from, to)
+  if (driver === 'mongodb') return input
   const parts = protect(sql, driver, from, to)
   if (!parts) return input
   const { masked, saved } = parts

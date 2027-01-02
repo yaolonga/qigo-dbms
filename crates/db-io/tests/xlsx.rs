@@ -664,3 +664,47 @@ fn xlsx_rejects_ambiguous_values_and_misplaced_rows() {
     let unknown = worksheet("<row><c t='unknown'><v>0</v></c></row>");
     assert_eq!(import(&unknown).unwrap_err().kind(), ErrorKind::Unsupported);
 }
+
+#[test]
+fn opt_in_deflate_import_checks_size_and_crc_before_callbacks() {
+    use flate2::{write::DeflateEncoder, Compression};
+    use std::io::Write;
+    let xml = br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>id</t></is></c></row><row><c><v>42</v></c></row></sheetData></worksheet>"#;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(xml).unwrap();
+    let data = encoder.finish().unwrap();
+    let mut bytes = archive(&[(SHEET, &data)]);
+    let central = 30 + SHEET.len() + data.len();
+    set16(&mut bytes, 8, 8);
+    set16(&mut bytes, central + 10, 8);
+    set32(&mut bytes, 14, crc32(xml));
+    set32(&mut bytes, central + 16, crc32(xml));
+    set32(&mut bytes, 22, xml.len() as u32);
+    set32(&mut bytes, central + 24, xml.len() as u32);
+
+    let mut registry = Registry::default();
+    registry.register_importer("xlsx", db_io::Xlsx::with_deflate());
+    let report = registry
+        .import("xlsx", &mut bytes.as_slice(), None, |names, row| {
+            assert_eq!(names, ["id"]);
+            assert_eq!(row, [Some("42".into())]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(report.rows, 1);
+
+    for size in [0, xml.len() as u32 - 1, xml.len() as u32 + 1, u32::MAX] {
+        let mut bad = bytes.clone();
+        set32(&mut bad, 22, size);
+        set32(&mut bad, central + 24, size);
+        assert!(registry
+            .import("xlsx", &mut bad.as_slice(), None, |_, _| panic!())
+            .is_err());
+    }
+    bytes[14] ^= 1;
+    bytes[central + 16] ^= 1;
+    let err = registry
+        .import("xlsx", &mut bytes.as_slice(), None, |_, _| panic!())
+        .unwrap_err();
+    assert!(err.to_string().contains("CRC"));
+}

@@ -370,7 +370,7 @@ impl Importer for CsvOptions {
             };
             // Give width errors the physical start line without wrapping errors
             // from the user callback, which may also return InvalidData.
-            if row.len() != width {
+            if row.len() != width && !sink.variable_width {
                 return Err(at_line(start, record.width_error(width, row.len())));
             }
             sink.push(row)?;

@@ -31,7 +31,9 @@ impl Host {
             user: marker(),
             database: "fixture".into(),
             tls: false,
+            auth_source: String::new(),
             db_index: 0,
+            redis: Default::default(),
             timeout_ms: 0,
         }).collect();
         Self { profiles, calls: RefCell::default() }
@@ -131,6 +133,7 @@ fn percent_escaped_tools_and_keys_never_dispatch_or_override_exact_fields() {
     for tool in [
         "list_connections", "list_tables", "describe_table", "run_query",
         "list_keys", "get_key", "delete_key", "expire_key", "run_redis_command",
+        "list_databases", "list_collections", "collection_stats", "list_indexes", "find_documents",
     ] {
         let params = json!({"name":tool.replace('_', "%5F"),"arguments":null});
         assert_eq!(call(&mut server, params), invalid_params());
